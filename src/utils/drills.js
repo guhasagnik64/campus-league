@@ -1,3 +1,5 @@
+import { API_BASE_URL } from "../apiConfig";
+
 export const AVAILABLE_DRILLS = [
     { id: 'pass_support', name: '3ss & Support', label: '3-Player Pass & Support Rotation' },
     { id: 'dribbble_pass', name: 'dribbble_pass', label: 'Dribble & Pass Drill' },
@@ -51,3 +53,41 @@ export const DRILL_RULES = {
         ]
     }
 };
+
+export async function pollDrillResult(
+    jobId,
+    { onProgress, intervalMs = 2000, maxAttempts = 90 } = {}
+) {
+    if (!jobId) {
+        throw new Error("Missing drill job ID.");
+    }
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const res = await fetch(`${API_BASE_URL}/api/drill-result/${encodeURIComponent(jobId)}`, {
+            cache: "no-store",
+        });
+
+        if (!res.ok) {
+            throw new Error(`Failed to fetch drill status (${res.status}).`);
+        }
+
+        const data = await res.json();
+        const status = String(data.status || "").toLowerCase();
+
+        if (onProgress) {
+            onProgress(data, attempt);
+        }
+
+        if (status === "completed" || status === "complete" || status === "done") {
+            return data;
+        }
+
+        if (status === "failed" || status === "error") {
+            throw new Error(data.error || data.message || "Drill analysis failed.");
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+
+    throw new Error("Timed out waiting for drill analysis result.");
+}
