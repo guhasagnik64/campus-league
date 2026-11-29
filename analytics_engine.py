@@ -299,7 +299,15 @@ def process_drill_and_match_leaderboard(
                 crop_emb = extract_visual_embedding(crop)
 
                 if track_id not in track_to_canonical:
-                    matched_info, reid_score = resolve_reid_identity(crop, registered_embeddings)
+                   matched_info, reid_score = resolve_reid_identity(
+                           crop,
+                           registered_embeddings
+                                                )
+
+    # Prioritise the selected player when an ID is supplied.
+    if target_player_id is not None:
+        if matched_info and str(matched_info["player_id"]) != str(target_player_id):
+            matched_info = None
 
                     if matched_info:
                         canonical_id = matched_info["player_id"]

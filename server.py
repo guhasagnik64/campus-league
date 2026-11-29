@@ -291,17 +291,18 @@ async def process_video(
         for crop_id, profile in roster_mapping.items():
             if crop_id not in REGISTERED_PLAYERS_DB:
                 REGISTERED_PLAYERS_DB[crop_id] = profile
-        # ---------------------------------
+        # ---------------------------------s
 
         visual_ids = list(roster_mapping.keys())
 
-        results = process_drill_and_match_leaderboard(
-            video_path=video_path,
-            registered_players_db=REGISTERED_PLAYERS_DB,
-            player_visual_ids=visual_ids,
-            group_id=groupId,
-            target_player_id=playerId # 👈 Ensure the user ID is explicitly forwarded here
-        )
+       results = process_drill_and_match_leaderboard(
+           video_path=video_path,
+           registered_players_db=REGISTERED_PLAYERS_DB,
+           player_visual_ids=visual_ids,
+           group_id=groupId,
+           target_player_id=playerId,
+           drill_title=drillType
+     )
 
         # Extract player data dynamically and normalize scores
         raw_list = results.get("players", []) if isinstance(results, dict) and "players" in results else (results if isinstance(results, list) else [results])
