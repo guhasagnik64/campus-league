@@ -52,11 +52,10 @@ DRILL_PARAMETER_SPECS = {
 
 
 def build_player_parameters(sprint_speed, pass_acc, lateral_disp_m):
-    raw_items = [
-        ("sprint_accel", float(sprint_speed or 0.0)),
-        ("pass_accuracy", float(pass_acc or 0.0)),
-        ("lateral_displacement", round(float(lateral_disp_m or 0.0), 2)),
-    ]
+    raw_items = [("sprint_accel", float(sprint_speed or 0.0))]
+    if pass_acc is not None:   # passing accuracy is only reported for passing drills
+        raw_items.append(("pass_accuracy", float(pass_acc)))
+    raw_items.append(("lateral_displacement", round(float(lateral_disp_m or 0.0), 2)))
     parameters = []
     for key, val in raw_items:
         spec = DRILL_PARAMETER_SPECS[key]
@@ -299,15 +298,16 @@ def process_drill_and_match_leaderboard(
                 crop_emb = extract_visual_embedding(crop)
 
                 if track_id not in track_to_canonical:
-                   matched_info, reid_score = resolve_reid_identity(
-                           crop,
-                           registered_embeddings
-                                                )
+                    matched_info, reid_score = resolve_reid_identity(
+                        crop,
+                        registered_embeddings
+                    )
 
-    # Prioritise the selected player when an ID is supplied.
-    if target_player_id is not None:
-        if matched_info and str(matched_info["player_id"]) != str(target_player_id):
-            matched_info = None
+                    # Prioritise the selected player when an ID is supplied:
+                    # a detection matched to a different registered player is treated as unregistered.
+                    if target_player_id is not None:
+                        if matched_info and str(matched_info["player_id"]) != str(target_player_id):
+                            matched_info = None
 
                     if matched_info:
                         canonical_id = matched_info["player_id"]
@@ -439,7 +439,8 @@ def process_drill_and_match_leaderboard(
         
         ovr_score = analytics_result.get("score") or analytics_result.get("ovr_rating", 75)
         sprint_speed = analytics_result.get("sprint_acceleration_rate", calc_speed_kmh)
-        pass_acc = analytics_result.get("passing_accuracy", 85)
+        # Passing accuracy only exists for passing drills; never invent a default for other drills.
+        pass_acc = analytics_result.get("passing_accuracy") if "pass" in str(drill_title).lower() else None
         player_params = build_player_parameters(sprint_speed, pass_acc, lateral_disp)
 
         leaderboard_players.append({
@@ -455,7 +456,7 @@ def process_drill_and_match_leaderboard(
             "raw_speed": sprint_speed,
             "raw_pass_acc": pass_acc,
             "speed": f"{sprint_speed} km/h" if pdata["is_registered"] else "🔒 Locked",
-            "pass_acc": f"{pass_acc}%" if pdata["is_registered"] else "🔒 Locked",
+            "pass_acc": (f"{pass_acc}%" if pdata["is_registered"] else "🔒 Locked") if pass_acc is not None else None,
             "ovr_score": ovr_score,
             "parameters": player_params,
             "coach_feedback": analytics_result.get("coach_feedback", [])

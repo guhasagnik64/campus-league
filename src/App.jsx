@@ -27,6 +27,28 @@ import DailyReport from './components/DailyReport';
 import GlobalCampusLeaderboard from './components/GlobalCampusLeaderboard';
 import PlayerProfileScorecard from './components/PlayerProfileScorecard';
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000';
+
+// Waits for a background drill analysis to finish and returns the server's final answer.
+// Never invents a result: if the server cannot be reached or loses the job, it says so.
+async function pollDrillResult(baseUrl, jobId, intervalMs = 4000, timeoutMs = 30 * 60 * 1000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    try {
+      const res = await fetch(`${baseUrl}/api/drill-result/${encodeURIComponent(jobId)}`);
+      if (res.status === 404) {
+        return { status: 'failed', message: 'The result is no longer available (the server may have restarted). Please upload the video again.' };
+      }
+      if (res.ok) {
+        const data = await res.json();
+        if (data.status && data.status !== 'processing') return data;
+      }
+    } catch (err) {
+      // Temporary network problem: keep waiting.
+    }
+  }
+  return { status: 'failed', message: 'The analysis is taking longer than expected. Please check back later.' };
+}
 const MAX_DRILL_VIDEO_SECONDS = 300;
 // ==========================================
 // 1. STUDENT ATTIRE UPLOADER COMPONENT
@@ -283,7 +305,7 @@ function AcademyDashboard({ userStreak = 6, requiresSubscription = true, userRol
 
       <div style={{ background: '#1e293b', padding: '16px', borderRadius: '8px', marginBottom: '20px' }}>
         <h4 style={{ margin: '0 0 10px 0', color: '#38bdf8' }}>📊 Free Daily Drill Overview</h4>
-        <p style={{ margin: 0, fontSize: '14px', color: '#cbd5e1' }}>Sprint Velocity: <strong>26.4 km/h</strong> | Pass Accuracy: <strong>84%</strong></p>
+        <p style={{ margin: 0, fontSize: '14px', color: '#cbd5e1' }}>Your latest drill results appear here after you upload a drill video in the Live Drills tab.</p>
       </div>
 
       {requiresSubscription && userRole !== 'Admin Executive' && (
@@ -762,11 +784,17 @@ const handleLaunchAnalysis = async () => {
       formData.append("groupId", groupId || "default_facility");
       formData.append("coachId", user?.coachName || "Coach Tamal");
 
-      let responseData = null;
+      const UPLOAD_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const baseReport = {
+        drill_type: selectedDrill,
+        drill_name: activeDrillName,
+        player_name: activePlayerName
+      };
 
-      // Safe non-blocking fetch to /api/upload-drill with fallback to /api/upload-analysis
+      let responseData = null;
+      let failureReason = null;
+
       try {
-        const UPLOAD_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000';
         let res = await fetch(`${UPLOAD_BASE_URL}/api/upload-drill`, {
           method: "POST",
           body: formData,
@@ -782,51 +810,89 @@ const handleLaunchAnalysis = async () => {
           const contentType = res.headers.get("content-type");
           if (contentType && contentType.includes("application/json")) {
             responseData = await res.json();
+          } else {
+            failureReason = "The server sent a response the app could not read.";
           }
+        } else {
+          failureReason = `The server rejected the upload (error ${res.status}).`;
         }
       } catch (netErr) {
-        console.warn("Backend server offline/unreachable. Utilizing active fallback evaluation:", netErr);
+        console.warn("Analysis server unreachable:", netErr);
+        failureReason = "Could not reach the analysis server. Check your connection and try again.";
       }
 
-      // Safe evaluation metrics
-      const calculatedPass = responseData?.passAccuracy ?? responseData?.scorecard?.pass_accuracy ?? 84;
-      const calculatedSprint = responseData?.sprintAccel ?? responseData?.scorecard?.speed ?? 26.4;
-      const calculatedScore = responseData?.score ?? responseData?.scorecard?.ovr_score ?? 88;
-      const calculatedControl = responseData?.controlPrecision ?? 84.5;
+      if (!responseData) {
+        setAnalysisReport({ ...baseReport, status: "failed", message: failureReason || "No response from the analysis server." });
+        return;
+      }
 
-      const finalData = {
-        success: true,
-        passAccuracy: calculatedPass,
-        sprintAccel: calculatedSprint,
-        controlPrecision: calculatedControl,
-        score: calculatedScore,
-        player_name: activePlayerName,
-        drill_type: selectedDrill || "3-Player Pass & Support Rotation",
-        drill_name: activeDrillName,
-        rule_evaluations: responseData?.rule_evaluations || (DRILL_RULES[selectedDrill]?.rules || DRILL_RULES.outside_cut.rules).map((rule) => ({ rule, status: "Evaluated" })),
-        tracking: responseData?.tracking || { playersTracked: 1, ballTracked: true },
-        createdAt: new Date().toISOString()
-      };
-      setAnalysisReport(finalData);
-
-      // 1. NON-BLOCKING FIRESTORE PERSISTENCE
-      try {
-        await addDoc(collection(db, "leaderboard"), {
-          ...finalData,
-          createdAt: serverTimestamp()
+      // Dribbling / cone drills are analysed in the background: wait for the real result.
+      let outcome = responseData;
+      if (responseData.status === "processing" && responseData.job_id) {
+        setAnalysisReport({
+          ...baseReport,
+          status: "processing",
+          message: "Video received. The AI is analysing it, which can take a few minutes. Keep this page open."
         });
-      } catch (fsErr) {
-        console.warn("Firestore sync skipped due to network connectivity:", fsErr);
+        outcome = await pollDrillResult(UPLOAD_BASE_URL, responseData.job_id);
       }
 
-      alert("Video analysis complete! Daily Report and Leaderboard updated.");
+      if (outcome?.status === "complete" && outcome.result) {
+        const result = outcome.result;
+        const finalData = {
+          ...baseReport,
+          status: "complete",
+          drill_name: result.drill_name || activeDrillName,
+          score: result.score ?? null,
+          display_metrics: result.display_metrics || [],
+          rule_evaluations: result.rule_evaluations || [],
+          coach_feedback: result.coach_feedback || [],
+          reliability: result.reliability || "normal",
+          identity_confirmed: result.identity_confirmed ?? null,
+          tracking: result.tracking || null,
+          createdAt: new Date().toISOString()
+        };
+        setAnalysisReport(finalData);
+
+        // Save only real results to the leaderboard.
+        if (finalData.score !== null && finalData.identity_confirmed !== false) {
+          try {
+            await addDoc(collection(db, "leaderboard"), {
+              ...finalData,
+              createdAt: serverTimestamp()
+            });
+          } catch (fsErr) {
+            console.warn("Firestore sync skipped due to network connectivity:", fsErr);
+          }
+        }
+        alert("Video analysis complete! Your results are shown below.");
+      } else if (outcome?.status === "no_data") {
+        setAnalysisReport({
+          ...baseReport,
+          status: "no_data",
+          message: outcome.message || "No player could be analysed in this video."
+        });
+      } else {
+        setAnalysisReport({
+          ...baseReport,
+          status: "failed",
+          message: outcome?.message || outcome?.error || "The analysis did not finish. The server may need to be updated."
+        });
+      }
     } catch (err) {
       console.error("Unhandled error caught in handleLaunchAnalysis:", err);
-      alert("Analysis complete.");
+      setAnalysisReport({
+        drill_type: selectedDrill,
+        drill_name: activeDrillName,
+        player_name: activePlayerName,
+        status: "failed",
+        message: "Something went wrong while analysing the video. Please try again."
+      });
     } finally {
       setIsAnalyzing(false);
     }
   };
+
   const handleLogin = async (role = 'student') => {
     // 1. ADMIN LOGIN PATH: Immediate entry without requiring athlete form details
     if (role === 'admin') {
@@ -1154,33 +1220,96 @@ const handleLaunchAnalysis = async () => {
           <h3 style={{ margin: '0 0 12px 0', color: '#38bdf8' }}>
             📈 AI Drill Performance Analysis
           </h3>
-          <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#94a3b8' }}>
-            Drill: <strong>{analysisReport?.drill_name || selectedDrill}</strong> · Status: <strong>{isAnalyzing ? 'Analyzing...' : (analysisReport ? 'Completed' : 'Ready')}</strong>
-          </p>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px', marginBottom: '14px' }}>
-            <div style={{ backgroundColor: '#1e293b', padding: '10px', borderRadius: '8px' }}>
-              <div style={{ fontSize: '11px', color: '#94a3b8' }}>Score</div>
-              <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#34d399' }}>{analysisReport?.score ?? '--'}</div>
-            </div>
-            <div style={{ backgroundColor: '#1e293b', padding: '10px', borderRadius: '8px' }}>
-              <div style={{ fontSize: '11px', color: '#94a3b8' }}>Pass Acc</div>
-              <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#38bdf8' }}>{analysisReport?.passAccuracy ?? '--'}%</div>
-            </div>
-            <div style={{ backgroundColor: '#1e293b', padding: '10px', borderRadius: '8px' }}>
-              <div style={{ fontSize: '11px', color: '#94a3b8' }}>Speed</div>
-              <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#fbbf24' }}>{analysisReport?.sprintAccel ?? '--'}</div>
-            </div>
-          </div>
-          <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
-            <strong>Rule-Based Drill Evaluation:</strong>
-            <ul style={{ margin: '8px 0 0 18px', padding: 0 }}>
-              {(analysisReport?.rule_evaluations || (DRILL_RULES[selectedDrill]?.rules || DRILL_RULES.outside_cut.rules).map((r) => ({ rule: r, status: 'Pending' }))).map((item, idx) => (
-                <li key={idx} style={{ marginBottom: '4px' }}>
-                  {typeof item === 'string' ? item : `${item.rule} (${item.status})`}
-                </li>
-              ))}
-            </ul>
-          </div>
+          {(() => {
+            const status = analysisReport?.status;
+            const statusLabel = isAnalyzing
+              ? 'Analyzing...'
+              : status === 'complete' ? 'Completed'
+              : status === 'no_data' ? 'No data'
+              : status === 'failed' ? 'Failed'
+              : 'Ready';
+            const fallbackRules = (DRILL_RULES[selectedDrill]?.rules || DRILL_RULES.outside_cut.rules).map((r) => ({
+              rule: r,
+              status: status === 'complete' ? 'NOT EVALUATED' : 'PENDING',
+              detail: ''
+            }));
+            const ruleItems = analysisReport?.rule_evaluations?.length ? analysisReport.rule_evaluations : fallbackRules;
+            const ruleColor = (st) => (st === 'PASS' ? '#34d399' : st === 'FAIL' ? '#f87171' : '#94a3b8');
+            const ruleMark = (st) => (st === 'PASS' ? '✓' : st === 'FAIL' ? '✗' : '•');
+            const showMessage = analysisReport?.message && (status === 'failed' || status === 'no_data' || status === 'processing');
+            return (
+              <>
+                <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#94a3b8' }}>
+                  Drill: <strong>{analysisReport?.drill_name || selectedDrill}</strong> · Status: <strong>{statusLabel}</strong>
+                </p>
+
+                {showMessage && (
+                  <div style={{
+                    margin: '0 0 12px 0', padding: '10px', borderRadius: '8px', fontSize: '12px',
+                    backgroundColor: status === 'failed' ? 'rgba(248, 113, 113, 0.12)' : 'rgba(148, 163, 184, 0.12)',
+                    color: status === 'failed' ? '#fca5a5' : '#cbd5e1'
+                  }}>
+                    {analysisReport.message}
+                  </div>
+                )}
+
+                {status === 'complete' && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '10px', marginBottom: '14px' }}>
+                    <div style={{ backgroundColor: '#1e293b', padding: '10px', borderRadius: '8px' }}>
+                      <div style={{ fontSize: '11px', color: '#94a3b8' }}>Score</div>
+                      <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#34d399' }}>{analysisReport?.score ?? '--'}</div>
+                    </div>
+                    {(analysisReport.display_metrics || []).map((metric, idx) => (
+                      <div key={idx} style={{ backgroundColor: '#1e293b', padding: '10px', borderRadius: '8px' }}>
+                        <div style={{ fontSize: '11px', color: '#94a3b8' }}>{metric.label}</div>
+                        <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#38bdf8' }}>{metric.value}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {status === 'complete' && analysisReport.identity_confirmed === false && (
+                  <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: '#fbbf24' }}>
+                    We could not confirm which player in the video is you, so this shows the top tracked athlete and was not added to the leaderboard. Check that your intake photo is registered.
+                  </p>
+                )}
+
+                {status === 'complete' && analysisReport.reliability === 'low' && (
+                  <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: '#fbbf24' }}>
+                    The ball was hard to see in this video, so treat these results as a rough guide.
+                  </p>
+                )}
+
+                <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
+                  <strong>Rule-Based Drill Evaluation:</strong>
+                  <ul style={{ margin: '8px 0 0 18px', padding: 0, listStyle: 'none' }}>
+                    {ruleItems.map((item, idx) => (
+                      <li key={idx} style={{ marginBottom: '4px' }}>
+                        {typeof item === 'string' ? item : (
+                          <>
+                            <span style={{ color: ruleColor(item.status), fontWeight: 'bold' }}>{ruleMark(item.status)} {item.status}</span>
+                            {' '}{item.rule}
+                            {item.detail ? <span style={{ color: '#94a3b8' }}> · {item.detail}</span> : null}
+                          </>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                {status === 'complete' && analysisReport.coach_feedback?.length > 0 && (
+                  <div style={{ fontSize: '12px', color: '#cbd5e1', marginTop: '12px' }}>
+                    <strong>Coach feedback:</strong>
+                    <ul style={{ margin: '8px 0 0 18px', padding: 0 }}>
+                      {analysisReport.coach_feedback.map((line, idx) => (
+                        <li key={idx} style={{ marginBottom: '4px' }}>{line}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
       </div>
 

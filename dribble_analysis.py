@@ -69,6 +69,25 @@ DEFAULT_CONES = [
 COCO_L_ANKLE, COCO_R_ANKLE = 15, 16
 
 
+class DribbleError(Exception):
+    """A problem the user should be told about (missing models, unreadable video, ...)."""
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+def write_out(path, payload):
+    """Writes the result file the app/server reads. Never raises."""
+    if not path:
+        return
+    try:
+        with open(path, "w") as f:
+            json.dump(payload, f, indent=2, default=str)
+        print(f"[DRIBBLE] results written to {path}", flush=True)
+    except OSError as err:
+        print(f"[DRIBBLE ERROR] could not write {path}: {err}", flush=True)
+
+
 def _dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
@@ -271,9 +290,8 @@ def _load_yolo():
         from ultralytics import YOLO
         import torch
     except ImportError as err:
-        print(f"[DRIBBLE ERROR] ultralytics / torch are not installed here ({err}). "
-              f"Run this on a machine where the project's virtualenv is active.", flush=True)
-        sys.exit(2)
+        raise DribbleError(f"ultralytics / torch are not installed here ({err}). "
+                           f"Run this where the project's virtualenv is active.", code=2)
     if torch.backends.mps.is_available():
         device = "mps"
     elif torch.cuda.is_available():
@@ -345,8 +363,7 @@ def run_video(video_path, analyzer, args):
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        print(f"[DRIBBLE ERROR] cannot open video: {video_path}", flush=True)
-        sys.exit(3)
+        raise DribbleError(f"cannot open video: {video_path}", code=3)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     if fps != fps or fps <= 0:
         fps = 30.0
@@ -438,7 +455,7 @@ def run_video(video_path, analyzer, args):
         print("[DRIBBLE WARNING] more than 30% of frames were skipped for camera movement. "
               "Use --start_sec/--end_sec to choose the steady part, or re-measure --cones.", flush=True)
     if analysed == 0:
-        print("[DRIBBLE ERROR] no frames could be analysed (camera never matched the reference view).", flush=True)
+        raise DribbleError("no frames could be analysed (the camera view never matched the reference view)", code=4)
 
 
 # ---------------------------------------------------------------------
@@ -467,7 +484,8 @@ def save_local_scorecard(tenant_id, entity_id, player_name, drill_label, result,
 
 
 def score_and_publish(per_track, args):
-    from drill_analytics import analyze_dribbling_session, save_analysis_to_firestore
+    from drill_analytics import (analyze_dribbling_session, save_analysis_to_firestore,
+                                 evaluate_dribbling_rules, build_dribbling_display_metrics)
 
     target_foot = args.target_foot or infer_target_foot(args.drill_name)
     drill_label = args.drill_name.replace("_", " ").title()
@@ -475,6 +493,9 @@ def score_and_publish(per_track, args):
     for tid, metrics in per_track.items():
         metrics = dict(metrics, player_id=f"track_{tid}", drill=args.drill_name)
         result = analyze_dribbling_session(metrics, target_foot=target_foot)
+        if "score" in result:
+            result["display_metrics"] = build_dribbling_display_metrics(metrics, result)
+            result["rule_evaluations"] = evaluate_dribbling_rules(args.drill_name, metrics, target_foot)
         scored.append((tid, metrics, result))
 
     scored.sort(key=lambda item: item[1]["dribble_frames"], reverse=True)
@@ -536,12 +557,21 @@ def main():
         return
 
     analyzer = DribbleAnalyzer(cones)
-    run_video(args.video, analyzer, args)
-    per_track = analyzer.finalize()
+    try:
+        run_video(args.video, analyzer, args)
+    except DribbleError as err:
+        print(f"[DRIBBLE ERROR] {err}", flush=True)
+        write_out(args.out, {"status": "failed", "error": str(err)})
+        sys.exit(err.code)
 
+    per_track = analyzer.finalize()
     if not per_track:
-        print("[DRIBBLE] no dribbling detected (no moving player with the ball). "
-              "Check the ball model/confidence and the cone positions.", flush=True)
+        message = ("No dribbling was detected (no moving player with the ball). "
+                   "Check that the ball is visible and the cone positions match the camera view.")
+        print(f"[DRIBBLE] {message}", flush=True)
+        write_out(args.out, {"status": "no_data", "message": message,
+                             "ball_detect_rate": round(analyzer.frames_with_ball / analyzer.frames_total, 3)
+                             if analyzer.frames_total else 0.0})
         return
 
     target_tid, target_foot, scored, published = score_and_publish(per_track, args)
@@ -558,13 +588,32 @@ def main():
         else:
             print(f"track {tid}{tag}: {result.get('status')}", flush=True)
 
-    if args.out:
-        with open(args.out, "w") as f:
-            json.dump({"video": args.video, "target_foot": target_foot, "target_track": target_tid,
-                       "published": published,
-                       "tracks": [{"track_id": tid, "metrics": m, "result": r} for tid, m, r in scored]},
-                      f, indent=2, default=str)
-        print(f"[DRIBBLE] full results written to {args.out}", flush=True)
+    target = next(((m, r) for tid, m, r in scored if tid == target_tid), None)
+    if target is None or "score" not in target[1]:
+        write_out(args.out, {"status": "no_data",
+                             "message": "A player was tracked but no ball contact was detected."})
+        return
+
+    t_metrics, t_result = target
+    payload = {
+        "status": "complete",
+        "result": {
+            "drill_type": args.drill_name,
+            "drill_name": args.drill_name.replace("_", " ").title(),
+            "player_id": args.entity_id or f"track_{target_tid}",
+            "player_name": args.player or f"Player {target_tid}",
+            "score": t_result["score"],
+            "display_metrics": t_result["display_metrics"],
+            "rule_evaluations": t_result["rule_evaluations"],
+            "coach_feedback": t_result.get("coach_feedback", []),
+            "reliability": t_result.get("reliability", "normal"),
+            "tracking": {"players_tracked": len(scored), "ball_detect_rate": t_metrics.get("ball_detect_rate")},
+            "target_foot": target_foot,
+            "published": published,
+        },
+        "tracks": [{"track_id": tid, "metrics": m, "result": r} for tid, m, r in scored],
+    }
+    write_out(args.out, payload)
 
 
 if __name__ == "__main__":

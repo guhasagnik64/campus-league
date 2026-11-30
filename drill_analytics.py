@@ -27,60 +27,53 @@ def initialize_firestore():
     Initialize Firebase Admin SDK once.
 
     Credential lookup order:
-    1. FIREBASE_CREDENTIALS env var (JSON string or file path)
-    2. /etc/secrets/firebase_credentials.json (Render Secret File)
-    3. ./firebase_credentials.json (local / app root)
+    1. FIREBASE_CREDENTIALS environment variable
+    2. firebase_credentials.json in the backend root
     """
+
     global firebase_db
 
     if firebase_db is not None:
         return firebase_db
 
     try:
+        # Avoid initializing Firebase more than once.
         if firebase_admin._apps:
             firebase_db = firestore.client()
             return firebase_db
 
-        env_creds = (os.getenv("FIREBASE_CREDENTIALS") or "").strip()
-        cred = None
+        credentials_path = os.getenv(
+            "FIREBASE_CREDENTIALS",
+            "firebase_credentials.json"
+        )
 
-        if env_creds:
-            if env_creds.startswith("{"):
-                try:
-                    cred = credentials.Certificate(json.loads(env_creds))
-                except json.JSONDecodeError as je:
-                    print(
-                        f"[FIREBASE WARNING] FIREBASE_CREDENTIALS is not valid JSON ({je}); "
-                        "falling back to secret file paths."
-                    )
-            elif os.path.exists(env_creds):
-                cred = credentials.Certificate(env_creds)
-
-        if cred is None:
-            for candidate_path in (
-                "/etc/secrets/firebase_credentials.json",
-                "firebase_credentials.json",
-            ):
-                if os.path.exists(candidate_path):
-                    cred = credentials.Certificate(candidate_path)
-                    break
-
-        if cred is None:
+        if not os.path.exists(credentials_path):
             print(
-                "[FIREBASE WARNING] Credentials not found in FIREBASE_CREDENTIALS, "
-                "/etc/secrets/firebase_credentials.json, or firebase_credentials.json."
+                f"[FIREBASE WARNING] Credentials file not found: "
+                f"{credentials_path}"
             )
-            print("[FIREBASE WARNING] Firestore history saving is disabled.")
+            print(
+                "[FIREBASE WARNING] Firestore history saving is disabled."
+            )
             return None
 
+        cred = credentials.Certificate(credentials_path)
+
         firebase_admin.initialize_app(cred)
+
         firebase_db = firestore.client()
+
         print("[FIREBASE] Firestore initialized successfully.")
+
         return firebase_db
 
     except Exception as e:
-        print(f"[FIREBASE WARNING] Firestore initialization failed: {e}")
+        print(
+            f"[FIREBASE WARNING] Firestore initialization failed: {e}"
+        )
+
         firebase_db = None
+
         return None
 
 
@@ -96,6 +89,7 @@ def make_firestore_safe(value):
     """
     Convert NumPy / Python values into Firestore-compatible values.
     """
+
     if isinstance(value, dict):
         return {
             str(key): make_firestore_safe(val)
@@ -125,7 +119,6 @@ def make_firestore_safe(value):
 
     return value
 
-
 # =====================================================================
 # FIRESTORE DYNAMIC CONFIGURATION
 # =====================================================================
@@ -151,6 +144,7 @@ def get_drill_config(drill_name):
     except Exception as e:
         print(f"[FIRESTORE WARNING] Failed to fetch drill config for {drill_name}: {e}")
 
+    # Fallback default evaluation criteria
     return {
         "pass_accuracy_weight": 0.4,
         "sprint_accel_weight": 0.3,
@@ -172,15 +166,16 @@ def save_analysis_to_firestore(
     Save one completed CV drill analysis to Firestore.
 
     Creates:
-    1. daily_reports/{player_id}
+        1. daily_reports/{player_id}
            -> Primary report document for real-time React subscription
 
-    2. scorecards/{auto_id}
+        2. scorecards/{auto_id}
            -> Individual player historical report
 
-    3. leaderboards/{player_id}_{scorecard_id}
+        3. campus_leaderboard/{player_id}_{scorecard_id}
            -> Campus League leaderboard entry
     """
+
     db = initialize_firestore()
 
     if db is None:
@@ -190,17 +185,22 @@ def save_analysis_to_firestore(
         return False
 
     try:
+        # -------------------------------------------------------------
+        # Determine player ID
+        # -------------------------------------------------------------
         resolved_player_id = (
             player_id
             or analysis_result.get("player_id")
             or analysis_result.get("target_player")
         )
 
+        # Fallback to CV track ID if no registered player ID exists
         if not resolved_player_id or str(resolved_player_id).strip() in ["None", ""]:
             resolved_player_id = analysis_result.get("track_id", "Tracked_Player_Unknown")
 
         resolved_player_id = str(resolved_player_id)
 
+        # Only reject unidentifiable noise
         if resolved_player_id in [
             "UNIDENTIFIED",
             "Tracked_Player_Unknown",
@@ -212,6 +212,9 @@ def save_analysis_to_firestore(
             )
             return False
 
+        # -------------------------------------------------------------
+        # Determine drill name & fetch dynamic Firebase parameters
+        # -------------------------------------------------------------
         drill_name = (
             analysis_result.get("drill")
             or analysis_result.get("drill_type")
@@ -220,6 +223,9 @@ def save_analysis_to_firestore(
 
         drill_config = get_drill_config(drill_name)
 
+        # -------------------------------------------------------------
+        # Determine final CV score
+        # -------------------------------------------------------------
         score = analysis_result.get("score")
 
         if score is None:
@@ -243,57 +249,145 @@ def save_analysis_to_firestore(
 
         score = max(0, min(100, score))
 
+        # -------------------------------------------------------------
+        # Build coach feedback / shortcomings
+        # -------------------------------------------------------------
         shortcomings = []
 
-        coach_feedback = analysis_result.get("coach_feedback", [])
+        coach_feedback = analysis_result.get(
+            "coach_feedback",
+            []
+        )
+
         if isinstance(coach_feedback, list):
-            shortcomings.extend(str(item) for item in coach_feedback if item)
+            shortcomings.extend(
+                str(item)
+                for item in coach_feedback
+                if item
+            )
         elif coach_feedback:
             shortcomings.append(str(coach_feedback))
 
-        explicit_shortcomings = analysis_result.get("shortcomings", [])
-        if isinstance(explicit_shortcomings, list):
-            shortcomings.extend(str(item) for item in explicit_shortcomings if item)
-        elif explicit_shortcomings:
-            shortcomings.append(str(explicit_shortcomings))
+        explicit_shortcomings = analysis_result.get(
+            "shortcomings",
+            []
+        )
 
+        if isinstance(explicit_shortcomings, list):
+            shortcomings.extend(
+                str(item)
+                for item in explicit_shortcomings
+                if item
+            )
+        elif explicit_shortcomings:
+            shortcomings.append(
+                str(explicit_shortcomings)
+            )
+
+        # -------------------------------------------------------------
+        # Remove duplicate feedback
+        # -------------------------------------------------------------
         unique_shortcomings = []
+
         for item in shortcomings:
             if item not in unique_shortcomings:
                 unique_shortcomings.append(item)
 
+        # -------------------------------------------------------------
+        # 24-HOUR EXPIRATION
+        # -------------------------------------------------------------
         now = datetime.now(timezone.utc)
         expire_at = now + timedelta(hours=24)
 
+        # -------------------------------------------------------------
+        # Build individual player scorecard
+        # -------------------------------------------------------------
         firestore_data = {
+            # Identity
             "playerId": resolved_player_id,
             "player_id": resolved_player_id,
             "player_name": analysis_result.get("player_name", "Player"),
             "groupId": str(group_id),
+
+            # Drill
             "drillName": str(drill_name),
             "drill_name": str(drill_name),
+
+            # Final CV score
             "score": score,
+
+            # Coach/CV feedback
             "shortcomings": unique_shortcomings,
             "coachFeedback": unique_shortcomings,
             "coach_feedback": "\n".join(unique_shortcomings),
             "drawbacks": analysis_result.get("drawbacks", "\n".join(unique_shortcomings)),
             "written_breakdown": analysis_result.get("written_breakdown", ""),
+
+            # Creation time
             "createdAt": firestore.SERVER_TIMESTAMP,
             "updated_at": firestore.SERVER_TIMESTAMP,
+
+            # 24-hour Firestore TTL field
             "ttl": expire_at,
+
+            # Explicit expiry timestamp for frontend countdown
             "expireAt": expire_at,
-            "passingAccuracy": analysis_result.get("passing_accuracy"),
-            "pass_accuracy": analysis_result.get("passing_accuracy"),
-            "receptionOrientation": analysis_result.get("reception_orientation"),
-            "sprintAccelerationRate": analysis_result.get("sprint_acceleration_rate"),
-            "sprint_speed": analysis_result.get("sprint_acceleration_rate"),
-            "metrics": analysis_result.get("metrics_evaluated", {}),
-            "penaltiesApplied": analysis_result.get("penalties_applied", 0),
-            "trackedFaceUrl": analysis_result.get("tracked_face_url"),
-            "analysisStatus": analysis_result.get("status", "Completed")
+
+            # CV metrics
+            "passingAccuracy": analysis_result.get(
+                "passing_accuracy"
+            ),
+            "pass_accuracy": analysis_result.get(
+                "passing_accuracy"
+            ),
+
+            "receptionOrientation": analysis_result.get(
+                "reception_orientation"
+            ),
+
+            "sprintAccelerationRate": analysis_result.get(
+                "sprint_acceleration_rate"
+            ),
+            "sprint_speed": analysis_result.get(
+                "sprint_acceleration_rate"
+            ),
+
+            # Complete evaluated CV telemetry
+            "metrics": analysis_result.get(
+                "metrics_evaluated",
+                {}
+            ),
+
+            # Penalties generated by drill analysis
+            "penaltiesApplied": analysis_result.get(
+                "penalties_applied",
+                0
+            ),
+
+            # Optional tracked face
+            "trackedFaceUrl": analysis_result.get(
+                "tracked_face_url"
+            ),
+
+            # Processing status
+            "analysisStatus": analysis_result.get(
+                "status",
+                "Completed"
+            ),
+
+            # Drill-specific metrics and PASS/FAIL rule results (shown by the app)
+            "display_metrics": analysis_result.get("display_metrics") or [],
+            "rule_evaluations": analysis_result.get("rule_evaluations") or []
         }
 
-        ist = timezone(timedelta(hours=5, minutes=30))
+        # -------------------------------------------------------------
+        # Make all NumPy values Firestore compatible
+        # -------------------------------------------------------------
+        # -------------------------------------------------------------
+        # Mirror the field names/formats of the existing daily_reports docs
+        # (date_created, ovr_score, updatedAt, "70%" and "3.5 km/h" strings)
+        # -------------------------------------------------------------
+        ist = timezone(timedelta(hours=5, minutes=30))  # IST has no daylight saving
         _pa = analysis_result.get("passing_accuracy")
         _sp = analysis_result.get("sprint_acceleration_rate")
         firestore_data["ovr_score"] = score
@@ -304,14 +398,30 @@ def save_analysis_to_firestore(
         if _sp is not None:
             firestore_data["sprint_speed"] = f"{round(float(_sp), 1)} km/h"
 
-        firestore_data = make_firestore_safe(firestore_data)
+        firestore_data = make_firestore_safe(
+            firestore_data
+        )
 
+        # -------------------------------------------------------------
+        # 1. SAVE TO DAILY_REPORTS COLLECTION FOR FRONTEND LISTENER
+        # -------------------------------------------------------------
         daily_report_ref = db.collection("daily_reports").document(resolved_player_id)
         daily_report_ref.set(firestore_data, merge=True)
+
         print(f"[FIRESTORE] Live daily report updated for player: {resolved_player_id}")
 
-        scorecard_ref = db.collection("scorecards").document()
-        scorecard_ref.set(firestore_data)
+        # -------------------------------------------------------------
+        # 2. SAVE INDIVIDUAL HISTORICAL SCORECARD
+        # -------------------------------------------------------------
+        scorecard_ref = (
+            db.collection("scorecards")
+            .document()
+        )
+
+        scorecard_ref.set(
+            firestore_data
+        )
+
         scorecard_id = scorecard_ref.id
 
         print(
@@ -322,29 +432,65 @@ def save_analysis_to_firestore(
             f"expires={expire_at.isoformat()}"
         )
 
+        # -------------------------------------------------------------
+        # 3. SAVE CAMPUS LEAGUE LEADERBOARD ENTRY
+        # -------------------------------------------------------------
         leaderboard_data = {
             "playerId": resolved_player_id,
+
             "groupId": str(group_id),
+
             "drillName": str(drill_name),
+
             "score": score,
-            "passingAccuracy": analysis_result.get("passing_accuracy"),
-            "receptionOrientation": analysis_result.get("reception_orientation"),
-            "sprintAccelerationRate": analysis_result.get("sprint_acceleration_rate"),
-            "metrics": analysis_result.get("metrics_evaluated", {}),
+
+            "passingAccuracy": analysis_result.get(
+                "passing_accuracy"
+            ),
+
+            "receptionOrientation": analysis_result.get(
+                "reception_orientation"
+            ),
+
+            "sprintAccelerationRate": analysis_result.get(
+                "sprint_acceleration_rate"
+            ),
+
+            "metrics": analysis_result.get(
+                "metrics_evaluated",
+                {}
+            ),
+
             "createdAt": firestore.SERVER_TIMESTAMP,
+
+            # Same 24-hour expiry
             "ttl": expire_at,
+
             "expireAt": expire_at,
+
+            # Link leaderboard entry back to report
             "scorecardId": scorecard_id,
-            "analysisStatus": analysis_result.get("status", "Completed")
+
+            "analysisStatus": analysis_result.get(
+                "status",
+                "Completed"
+            )
         }
 
-        leaderboard_data = make_firestore_safe(leaderboard_data)
+        leaderboard_data = make_firestore_safe(
+            leaderboard_data
+        )
 
         leaderboard_ref = (
             db.collection("leaderboards")
-            .document(f"{resolved_player_id}_{scorecard_id}")
+            .document(
+                f"{resolved_player_id}_{scorecard_id}"
+            )
         )
-        leaderboard_ref.set(leaderboard_data)
+
+        leaderboard_ref.set(
+            leaderboard_data
+        )
 
         print(
             "[FIRESTORE] Published leaderboard entry: "
@@ -361,18 +507,19 @@ def save_analysis_to_firestore(
         )
         return False
 
-
 # =====================================================================
 # HELPER FUNCTIONS
 # =====================================================================
 
-SCAN_YAW_THRESHOLD = 0.6
+SCAN_YAW_THRESHOLD = 0.6   # |head yaw| above this counts as a clear "look behind"
 
 
 def head_yaw_from_keypoints(kpt):
     """
     Head-turn proxy from COCO pose keypoints (17 x [x, y, conf]).
     Returns signed yaw in [-1, 1]: 0 = facing the camera, +/-1 = fully turned.
+    Computed from nose position relative to the ear midpoint, normalized
+    by ear span so it is scale-invariant to box size.
     """
     if kpt is None:
         return 0.0
@@ -391,8 +538,10 @@ def head_yaw_from_keypoints(kpt):
 
 
 def get_distance(p1, p2):
+
     if p1 is None or p2 is None:
         return None
+
     return float(
         np.sqrt(
             (p1[0] - p2[0]) ** 2
@@ -401,9 +550,18 @@ def get_distance(p1, p2):
     )
 
 
-def apply_cone_penalties(base_score, cone_hits):
+def apply_cone_penalties(
+    base_score,
+    cone_hits
+):
+
     penalty = cone_hits * 10
-    final_score = max(0, base_score - penalty)
+
+    final_score = max(
+        0,
+        base_score - penalty
+    )
+
     return final_score, penalty
 
 
@@ -412,34 +570,60 @@ def save_player_face_crop(
     target_bbox,
     save_path="public/tracked_player_face.jpg"
 ):
+
     if frame is None or target_bbox is None:
         return False
 
     try:
+
         x1, y1, x2, y2 = target_bbox
+
         h, w, _ = frame.shape
 
         x1 = max(0, int(x1))
         y1 = max(0, int(y1))
+
         x2 = min(w, int(x2))
         y2 = min(h, int(y2))
 
         player_height = y2 - y1
+
         if player_height <= 0:
             return False
 
-        head_y2 = int(y1 + (player_height * 0.30))
-        face_crop = frame[y1:head_y2, x1:x2]
+        head_y2 = int(
+            y1 + (player_height * 0.30)
+        )
+
+        face_crop = frame[
+            y1:head_y2,
+            x1:x2
+        ]
 
         if face_crop.size > 0:
-            directory = os.path.dirname(save_path)
+
+            directory = os.path.dirname(
+                save_path
+            )
+
             if directory:
-                os.makedirs(directory, exist_ok=True)
-            cv2.imwrite(save_path, face_crop)
+                os.makedirs(
+                    directory,
+                    exist_ok=True
+                )
+
+            cv2.imwrite(
+                save_path,
+                face_crop
+            )
+
             return True
 
     except Exception as e:
-        print(f"Error cropping player face: {e}")
+
+        print(
+            f"Error cropping player face: {e}"
+        )
 
     return False
 
@@ -448,99 +632,256 @@ def save_player_face_crop(
 # UNIVERSAL JSON EVALUATOR ENGINE
 # =====================================================================
 
-def analyze_universal_drill(frame_data, drill_rules_json):
+def analyze_universal_drill(
+    frame_data,
+    drill_rules_json
+):
     """
-    Evaluates raw CV telemetry against dynamic JSON parameter rules.
+    Evaluates raw CV telemetry against dynamic
+    JSON parameter rules.
+
+    Supports:
+        - arbitrary metrics
+        - weighted scoring
+        - conditional penalties
+        - thresholds
+        - coach feedback
     """
-    if isinstance(drill_rules_json, str):
-        rules = json.loads(drill_rules_json)
+
+    if isinstance(
+        drill_rules_json,
+        str
+    ):
+        rules = json.loads(
+            drill_rules_json
+        )
     else:
         rules = drill_rules_json
 
-    player_id = frame_data.get("player_id", "Unknown")
+    player_id = frame_data.get(
+        "player_id",
+        "Unknown"
+    )
+
+    # -------------------------------------------------------------
+    # Extract required metrics
+    # -------------------------------------------------------------
 
     metric_values = {}
-    for metric_key in rules.get("required_metrics", []):
+
+    for metric_key in rules.get(
+        "required_metrics",
+        []
+    ):
+
         try:
-            metric_values[metric_key] = float(frame_data.get(metric_key, 75.0))
-        except (TypeError, ValueError):
+
+            metric_values[metric_key] = float(
+                frame_data.get(
+                    metric_key,
+                    75.0
+                )
+            )
+
+        except (
+            TypeError,
+            ValueError
+        ):
+
             metric_values[metric_key] = 75.0
 
-    weights = rules.get("weights", {})
+    # -------------------------------------------------------------
+    # Weighted composite score
+    # -------------------------------------------------------------
+
+    weights = rules.get(
+        "weights",
+        {}
+    )
+
     weighted_score = 0.0
     total_weight = 0.0
 
     for metric_key, weight in weights.items():
-        val = metric_values.get(metric_key, 75.0)
-        weighted_score += val * float(weight)
+
+        val = metric_values.get(
+            metric_key,
+            75.0
+        )
+
+        weighted_score += (
+            val * float(weight)
+        )
+
         total_weight += float(weight)
 
-    base_score = (weighted_score / total_weight) if total_weight > 0 else 75.0
+    if total_weight > 0:
+
+        base_score = (
+            weighted_score
+            / total_weight
+        )
+
+    else:
+
+        base_score = 75.0
+
+    # -------------------------------------------------------------
+    # Conditional penalties
+    # -------------------------------------------------------------
 
     penalties = 0
+
     feedback_msgs = []
 
-    for rule in rules.get("conditional_rules", []):
-        metric = rule.get("metric")
-        operator = rule.get("operator")
-        target_val = rule.get("value")
-        penalty_pts = rule.get("penalty", 0)
-        current_val = frame_data.get(metric, 0)
+    for rule in rules.get(
+        "conditional_rules",
+        []
+    ):
+
+        metric = rule.get(
+            "metric"
+        )
+
+        operator = rule.get(
+            "operator"
+        )
+
+        target_val = rule.get(
+            "value"
+        )
+
+        penalty_pts = rule.get(
+            "penalty",
+            0
+        )
+
+        current_val = frame_data.get(
+            metric,
+            0
+        )
 
         try:
+
             condition_met = False
-            if operator == "<" and current_val < target_val:
+
+            if (
+                operator == "<"
+                and current_val < target_val
+            ):
                 condition_met = True
-            elif operator == ">" and current_val > target_val:
+
+            elif (
+                operator == ">"
+                and current_val > target_val
+            ):
                 condition_met = True
-            elif operator == "==" and current_val == target_val:
+
+            elif (
+                operator == "=="
+                and current_val == target_val
+            ):
                 condition_met = True
 
             if condition_met:
-                penalties += float(penalty_pts)
-                if rule.get("message"):
-                    feedback_msgs.append(rule.get("message"))
-        except Exception as e:
-            print(f"[WARN] Conditional rule evaluation failed: {e}")
 
-    final_score = max(0, min(100, int(base_score - penalties)))
+                penalties += float(
+                    penalty_pts
+                )
+
+                if rule.get("message"):
+
+                    feedback_msgs.append(
+                        rule.get("message")
+                    )
+
+        except Exception as e:
+
+            print(
+                "[WARN] Conditional rule "
+                f"evaluation failed: {e}"
+            )
+
+    # -------------------------------------------------------------
+    # Final score
+    # -------------------------------------------------------------
+
+    final_score = max(
+        0,
+        min(
+            100,
+            int(
+                base_score - penalties
+            )
+        )
+    )
 
     return {
         "player_id": player_id,
-        "drill": rules.get("drill_name", "Custom Drill"),
+
+        "drill": rules.get(
+            "drill_name",
+            "Custom Drill"
+        ),
+
         "score": final_score,
-        "metrics_evaluated": metric_values,
-        "penalties_applied": penalties,
-        "coach_feedback": feedback_msgs,
-        "sprint_acceleration_rate": metric_values.get("sprint_accel", 75.0),
-        "passing_accuracy": metric_values.get("passing_accuracy", 80.0),
-        "reception_orientation": metric_values.get("reception_orientation", 80.0)
+
+        "metrics_evaluated":
+            metric_values,
+
+        "penalties_applied":
+            penalties,
+
+        "coach_feedback":
+            feedback_msgs,
+
+        "sprint_acceleration_rate":
+            metric_values.get(
+                "sprint_accel",
+                75.0
+            ),
+
+        "passing_accuracy":
+            metric_values.get(
+                "passing_accuracy",
+                80.0
+            ),
+
+        "reception_orientation":
+            metric_values.get(
+                "reception_orientation",
+                80.0
+            )
     }
 
 
 # =====================================================================
 # CORE DRILL ANALYZERS
 # =====================================================================
-
 def analyze_left_foot_outside_cut(frame_data):
     """
-    Evaluates individual technical performance for a left-foot outside cut drill.
+    Evaluates individual technical performance for a left-foot outside cut drill:
+    - Checks if the active foot used is the left foot.
+    - Measures ball proximity (close control).
+    - Measures lateral directional change (cut sharpness).
     """
     player_id = frame_data.get("player_id", "Unknown")
     active_foot = frame_data.get("active_foot", "RIGHT")
     dist_to_ball = frame_data.get("lateral_displacement_px", 30.0)
-
+    
     is_left_foot = (active_foot == "LEFT")
+    
     foot_score = 100 if is_left_foot else 50
     control_score = 90 if dist_to_ball < 40.0 else 70
+    
     final_score = int((foot_score * 0.6) + (control_score * 0.4))
-
+    
     feedback = []
     if is_left_foot:
         feedback.append("⚡ Excellent execution using the left foot outside cut")
     else:
         feedback.append("⚠️ Reminder: Execute the cut specifically using the outside of the left foot")
-
+        
     return {
         "player_id": player_id,
         "drill": "ft_foot_outside_cut",
@@ -551,71 +892,202 @@ def analyze_left_foot_outside_cut(frame_data):
         "coach_feedback": feedback
     }
 
+def run_drill_analysis(drill, frame_data, group_id=None):
+    """Unified drill router: dispatches to specialized drill analyzers
+    or the dynamic rules engine."""
+    if drill in ("ft_foot_outside_cut", "left_foot_outside_cut"):
+        return analyze_left_foot_outside_cut(frame_data)
+    if drill in ("dribbling_session", "dribble_slalom"):
+        return analyze_dribbling_session(frame_data)
+    if drill == "dribbling":
+        return analyze_dribbling(frame_data)
+    return analyze_universal_drill(frame_data, get_drill_config(drill))
+
 
 def analyze_dribbling(frame_data):
-    player_id = frame_data.get("player_id", "Unknown")
-    ball_pos = frame_data.get("ball")
-    feet_pos = frame_data.get("player_feet")
-    cones = frame_data.get("cones", [])
 
-    dist_to_ball = get_distance(feet_pos, ball_pos)
+    player_id = frame_data.get(
+        "player_id",
+        "Unknown"
+    )
+
+    ball_pos = frame_data.get(
+        "ball"
+    )
+
+    feet_pos = frame_data.get(
+        "player_feet"
+    )
+
+    cones = frame_data.get(
+        "cones",
+        []
+    )
+
+    dist_to_ball = get_distance(
+        feet_pos,
+        ball_pos
+    )
+
     if dist_to_ball is None:
+
         return {
             "player_id": player_id,
             "drill": "Dribbling",
-            "status": "Searching for Ball/Player"
+            "status":
+                "Searching for Ball/Player"
         }
 
-    close_control = dist_to_ball < 45.0
-    total_passes = max(frame_data.get("total_passes", 1), 1)
-    acc_passes = frame_data.get("accurate_passes", 0)
+    close_control = (
+        dist_to_ball < 45.0
+    )
+
+    total_passes = max(
+        frame_data.get(
+            "total_passes",
+            1
+        ),
+        1
+    )
+
+    acc_passes = frame_data.get(
+        "accurate_passes",
+        0
+    )
 
     if "accurate_passes" in frame_data:
-        passing_accuracy = round((acc_passes / total_passes) * 100)
+
+        passing_accuracy = round(
+            (
+                acc_passes
+                / total_passes
+            ) * 100
+        )
+
     else:
-        passing_accuracy = round(frame_data.get("pass_acc_pct", 85.0))
 
-    reception_orientation = round(frame_data.get("body_orientation_score", 80.0))
-    peak_accel = frame_data.get("accel_m_s2", 2.5)
-    sprint_accel_rate = min(100, round((peak_accel / 3.5) * 100))
+        passing_accuracy = round(
+            frame_data.get(
+                "pass_acc_pct",
+                85.0
+            )
+        )
 
-    control_score = 100 if close_control else 70
+    reception_orientation = round(
+        frame_data.get(
+            "body_orientation_score",
+            80.0
+        )
+    )
+
+    peak_accel = frame_data.get(
+        "accel_m_s2",
+        2.5
+    )
+
+    sprint_accel_rate = min(
+        100,
+        round(
+            (
+                peak_accel
+                / 3.5
+            ) * 100
+        )
+    )
+
+    # Dynamic score for this drill.
+    control_score = (
+        100
+        if close_control
+        else 70
+    )
+
     score = int(
-        (control_score * 0.40)
-        + (passing_accuracy * 0.30)
-        + (reception_orientation * 0.30)
+        (
+            control_score * 0.40
+        )
+        + (
+            passing_accuracy * 0.30
+        )
+        + (
+            reception_orientation * 0.30
+        )
     )
 
     feedback = []
+
     if close_control:
-        feedback.append("⚡ Excellent Close Ball Control")
+
+        feedback.append(
+            "⚡ Excellent Close Ball Control"
+        )
+
     else:
-        feedback.append("⚠️ Ball Pushed Too Far Ahead")
+
+        feedback.append(
+            "⚠️ Ball Pushed Too Far Ahead"
+        )
 
     if passing_accuracy >= 80:
-        feedback.append("🎯 Pass Delivered On Target")
+
+        feedback.append(
+            "🎯 Pass Delivered On Target"
+        )
+
     else:
-        feedback.append("⚠️ Pass Inaccurate or Off-Target")
+
+        feedback.append(
+            "⚠️ Pass Inaccurate or Off-Target"
+        )
 
     return {
         "player_id": player_id,
         "drill": "Dribbling",
-        "touch_detected": close_control,
-        "ball_proximity_px": round(dist_to_ball, 2),
-        "cones_detected": len(cones),
-        "control_rating": "High" if close_control else "Loose Control",
-        "passing_accuracy": passing_accuracy,
-        "reception_orientation": reception_orientation,
-        "sprint_acceleration_rate": sprint_accel_rate,
-        "score": max(0, min(100, score)),
-        "coach_feedback": feedback
+
+        "touch_detected":
+            close_control,
+
+        "ball_proximity_px":
+            round(
+                dist_to_ball,
+                2
+            ),
+
+        "cones_detected":
+            len(cones),
+
+        "control_rating":
+            (
+                "High"
+                if close_control
+                else "Loose Control"
+            ),
+
+        "passing_accuracy":
+            passing_accuracy,
+
+        "reception_orientation":
+            reception_orientation,
+
+        "sprint_acceleration_rate":
+            sprint_accel_rate,
+
+        "score":
+            max(
+                0,
+                min(100, score)
+            ),
+
+        "coach_feedback":
+            feedback
     }
 
 
 # =====================================================================
 # DRIBBLING SESSION (scores real ball / foot / cone measurements)
 # =====================================================================
-
+# Pace is relative until calibrated: cones cleared per second that maps to 0 and to 100.
+# Tune these two numbers with your coaches (they depend on cone spacing).
 DRIBBLE_PACE_MIN_CPS = 0.20
 DRIBBLE_PACE_MAX_CPS = 0.80
 
@@ -626,7 +1098,19 @@ def _clamp(value, low=0.0, high=100.0):
 
 def analyze_dribbling_session(metrics, target_foot=None):
     """
-    Scores one player's whole dribbling run from measured values.
+    Scores one player's whole dribbling run from measured values (produced by
+    dribble_analysis.py), not from per-frame guesses.
+
+    metrics keys:
+        player_id, drill, touches, close_control_ratio (0-1), cones_total,
+        cones_passed, cone_hits, slalom_time_sec, left_touches, right_touches,
+        loose_ball_events, ball_detect_rate (0-1)
+
+    target_foot: "left" / "right" to score only that foot (e.g. a left-foot
+    outside cut drill); None scores two-footed balance instead.
+
+    Weights: close control 40%, cone accuracy 25%, pace 20%, foot use 15%.
+    Components with no data are left out and the rest are re-weighted.
 
     Result slots reused for the app's existing fields:
         passing_accuracy         <- close-control %
@@ -654,9 +1138,12 @@ def analyze_dribbling_session(metrics, target_foot=None):
     loose = int(metrics.get("loose_ball_events", 0) or 0)
     detect_rate = float(metrics.get("ball_detect_rate", 1.0) or 0.0)
 
-    components = []
+    components = []  # (score, weight)
+
+    # Close control
     components.append((control_ratio, 0.40))
 
+    # Cone accuracy: share of cones cleared, minus 10 points per cone touched
     cone_score = None
     penalty = 0
     if cones_total > 0:
@@ -664,6 +1151,7 @@ def analyze_dribbling_session(metrics, target_foot=None):
         cone_score, penalty = apply_cone_penalties(cone_base, cone_hits)
         components.append((cone_score, 0.25))
 
+    # Pace: cones cleared per second between the first and last cone
     cones_per_sec = None
     pace_score = None
     if cones_passed >= 2 and slalom_time > 0:
@@ -672,6 +1160,7 @@ def analyze_dribbling_session(metrics, target_foot=None):
         pace_score = _clamp((cones_per_sec - DRIBBLE_PACE_MIN_CPS) / span * 100.0)
         components.append((pace_score, 0.20))
 
+    # Foot use
     foot_score = None
     foot_touches = left + right
     if foot_touches > 0:
@@ -684,7 +1173,7 @@ def analyze_dribbling_session(metrics, target_foot=None):
         components.append((foot_score, 0.15))
 
     total_weight = sum(w for _, w in components)
-    score = int(round(sum(s * w for s, w in components) / total_weight)) if total_weight > 0 else 0
+    score = int(round(sum(s * w for s, w in components) / total_weight))
 
     feedback = []
     if control_ratio >= 70:
@@ -708,57 +1197,169 @@ def analyze_dribbling_session(metrics, target_foot=None):
 
     if foot_touches > 0:
         left_pct = left / foot_touches * 100.0
-        right_pct = right / foot_touches * 100.0
-        if target_foot == "left":
-            feedback.append(f"🦶 Left-foot usage: {left_pct:.0f}% ({left}/{foot_touches} touches)")
-        elif target_foot == "right":
-            feedback.append(f"🦶 Right-foot usage: {right_pct:.0f}% ({right}/{foot_touches} touches)")
+        if target_foot in ("left", "right"):
+            used = left_pct if target_foot == "left" else 100.0 - left_pct
+            feedback.append(f"🦶 {used:.0f}% of touches with the {target_foot} foot (target foot)")
         else:
-            feedback.append(f"🦶 Foot balance: {left_pct:.0f}% Left / {right_pct:.0f}% Right")
+            feedback.append(f"🦶 Left foot {left_pct:.0f}% / right foot {100.0 - left_pct:.0f}% of touches")
+
+    reliability = "normal"
+    if detect_rate < 0.40:
+        reliability = "low"
+        feedback.append("ℹ️ Ball was visible in under 40% of frames, so treat this score as indicative only")
 
     return {
         "player_id": player_id,
         "drill": drill,
         "score": max(0, min(100, score)),
-        "passing_accuracy": round(control_ratio, 1),
-        "sprint_acceleration_rate": round(pace_score if pace_score is not None else 75.0, 1),
-        "reception_orientation": round(foot_score if foot_score is not None else 80.0, 1),
-        "penalties_applied": penalty,
-        "metrics_evaluated": {
-            "touches": touches,
-            "close_control_ratio": round(control_ratio / 100.0, 3),
-            "cones_total": cones_total,
-            "cones_passed": cones_passed,
-            "cone_hits": cone_hits,
-            "slalom_time_sec": slalom_time,
-            "left_touches": left,
-            "right_touches": right,
-            "loose_ball_events": loose,
-            "ball_detect_rate": round(detect_rate, 3),
-        },
-        "coach_feedback": feedback
+        "passing_accuracy": round(control_ratio),
+        "sprint_acceleration_rate": round(pace_score) if pace_score is not None else None,
+        "reception_orientation": round(foot_score) if foot_score is not None else None,
+        "coach_feedback": feedback,
+        "touches": touches,
+        "cones_passed": cones_passed,
+        "cones_total": cones_total,
+        "cone_hits": cone_hits,
+        "cones_per_sec": round(cones_per_sec, 2) if cones_per_sec is not None else None,
+        "left_touches": left,
+        "right_touches": right,
+        "reliability": reliability,
     }
 
 
-def run_drill_analysis(drill, frame_data, group_id=None):
-    """Unified drill router: dispatches to specialized drill analyzers
-    or the dynamic rules engine."""
-    if drill in ("ft_foot_outside_cut", "left_foot_outside_cut"):
-        return analyze_left_foot_outside_cut(frame_data)
-    if drill in ("dribbling_session", "dribble_slalom"):
-        return analyze_dribbling_session(frame_data)
-    if drill == "dribbling":
-        return analyze_dribbling(frame_data)
-    return analyze_universal_drill(frame_data, get_drill_config(drill))
+# =====================================================================
+# DRILL RULES (real PASS / FAIL) AND DRILL-SPECIFIC METRICS
+# =====================================================================
+# Thresholds are plain numbers so coaches can tune them in one place.
+DRIBBLE_MIN_CLOSE_CONTROL = 0.60   # ball close to the feet on at least this share of dribbling frames
+DRIBBLE_MIN_TARGET_FOOT = 0.60     # share of touches with the target foot
+DRIBBLE_TIME_LIMIT_SEC = 30.0      # time allowed from the first to the last cone
+
+PASS, FAIL, NOT_MEASURED = "PASS", "FAIL", "NOT MEASURED"
+
+
+def evaluate_dribbling_rules(drill_name, metrics, target_foot=None):
+    """
+    Turns measured dribbling values into rule results the app can show.
+    Every rule is PASS, FAIL or NOT MEASURED - never a placeholder.
+    Returns a list of {"rule", "status", "detail"}.
+    """
+    dribble_frames = int(metrics.get("dribble_frames", 0) or 0)
+    cones_total = int(metrics.get("cones_total", 0) or 0)
+    cones_passed = int(metrics.get("cones_passed", 0) or 0)
+    cone_hits = int(metrics.get("cone_hits", 0) or 0)
+    control = metrics.get("close_control_ratio")
+    left = int(metrics.get("left_touches", 0) or 0)
+    right = int(metrics.get("right_touches", 0) or 0)
+    slalom_time = float(metrics.get("slalom_time_sec", 0.0) or 0.0)
+    foot_touches = left + right
+    rules = []
+
+    # 1. tracked
+    rules.append({
+        "rule": "Player enters tracking zone",
+        "status": PASS if dribble_frames > 0 else FAIL,
+        "detail": f"Tracked dribbling for {dribble_frames} analysed frames" if dribble_frames > 0
+                  else "No dribbling player was tracked",
+    })
+
+    # 2. cones approached
+    if cones_total > 0:
+        rules.append({
+            "rule": "Player approaches cone",
+            "status": PASS if cones_passed >= 1 else FAIL,
+            "detail": f"{cones_passed} of {cones_total} cones reached",
+        })
+    else:
+        rules.append({"rule": "Player approaches cone", "status": NOT_MEASURED, "detail": "No cone positions configured"})
+
+    # 3. foot / cut execution
+    foot_name = {"left": "Left-foot", "right": "Right-foot"}.get(target_foot, "Two-footed")
+    if foot_touches == 0:
+        rules.append({"rule": f"{foot_name} dribbling executed cleanly", "status": NOT_MEASURED,
+                      "detail": "Foot used could not be read from the video"})
+    else:
+        if target_foot in ("left", "right"):
+            share = (left if target_foot == "left" else right) / foot_touches
+            ok = share >= DRIBBLE_MIN_TARGET_FOOT and cone_hits == 0
+            detail = (f"{share*100:.0f}% of touches with the {target_foot} foot, {cone_hits} cone(s) touched. "
+                      f"Which part of the foot touched the ball is not measured")
+        else:
+            share = 1.0 - abs(left - right) / foot_touches
+            ok = share >= DRIBBLE_MIN_TARGET_FOOT and cone_hits == 0
+            detail = f"Foot balance {share*100:.0f}%, {cone_hits} cone(s) touched"
+        rules.append({"rule": f"{foot_name} dribbling executed cleanly", "status": PASS if ok else FAIL, "detail": detail})
+
+    # 4. close control
+    if control is None or dribble_frames == 0:
+        rules.append({"rule": "Close ball control maintained", "status": NOT_MEASURED, "detail": "Ball not visible"})
+    else:
+        rules.append({
+            "rule": "Close ball control maintained",
+            "status": PASS if float(control) >= DRIBBLE_MIN_CLOSE_CONTROL else FAIL,
+            "detail": f"Ball close to the feet on {float(control)*100:.0f}% of dribbling frames "
+                      f"(needs {DRIBBLE_MIN_CLOSE_CONTROL*100:.0f}%)",
+        })
+
+    # 5. completed within the time limit
+    if cones_total == 0 or cones_passed < 2:
+        rules.append({"rule": "Drill completed within time limit", "status": NOT_MEASURED,
+                      "detail": "Fewer than two cones were cleared, so a time could not be measured"})
+    elif cones_passed < cones_total:
+        rules.append({"rule": "Drill completed within time limit", "status": FAIL,
+                      "detail": f"Only {cones_passed} of {cones_total} cones were cleared"})
+    else:
+        rules.append({
+            "rule": "Drill completed within time limit",
+            "status": PASS if slalom_time <= DRIBBLE_TIME_LIMIT_SEC else FAIL,
+            "detail": f"{slalom_time:.1f}s first to last cone (limit {DRIBBLE_TIME_LIMIT_SEC:.0f}s)",
+        })
+
+    return rules
+
+
+def build_dribbling_display_metrics(metrics, result=None):
+    """The metrics the app should show for a dribbling drill (and nothing else)."""
+    cones_total = int(metrics.get("cones_total", 0) or 0)
+    cones_passed = int(metrics.get("cones_passed", 0) or 0)
+    left = int(metrics.get("left_touches", 0) or 0)
+    right = int(metrics.get("right_touches", 0) or 0)
+    items = []
+    control = metrics.get("close_control_ratio")
+    if control is not None:
+        items.append({"label": "Close control", "value": f"{float(control)*100:.0f}%"})
+    if cones_total:
+        items.append({"label": "Cones cleared", "value": f"{cones_passed}/{cones_total}"})
+        items.append({"label": "Cones touched", "value": str(int(metrics.get("cone_hits", 0) or 0))})
+    items.append({"label": "Touches", "value": str(int(metrics.get("touches", 0) or 0))})
+    if left + right > 0:
+        items.append({"label": "Left / right foot", "value": f"{left} / {right}"})
+    slalom_time = float(metrics.get("slalom_time_sec", 0.0) or 0.0)
+    if slalom_time > 0:
+        items.append({"label": "Slalom time", "value": f"{slalom_time:.1f}s"})
+    if int(metrics.get("loose_ball_events", 0) or 0) > 0:
+        items.append({"label": "Ball got away", "value": f"{int(metrics.get('loose_ball_events'))}x"})
+    return items
 
 
 # =====================================================================
 # DRIBBLING + PASS
 # =====================================================================
 
-def analyze_dribble_and_pass(frame_data):
-    player_id = frame_data.get("player_id", "Unknown")
-    completion_time = frame_data.get("completion_time", 0.0)
+def analyze_dribble_and_pass(
+    frame_data
+):
+
+    player_id = frame_data.get(
+        "player_id",
+        "Unknown"
+    )
+
+    completion_time = frame_data.get(
+        "completion_time",
+        0.0
+    )
+
     return {
         "player_id": player_id,
         "drill": "Dribble and Pass",
@@ -819,46 +1420,6 @@ def build_player_history(frame_data):
             })
 
     return history
-
-
-def map_tracks_to_registered_players(player_history, registered_players=None, player_visual_ids=None):
-    """
-    Maps tracked IDs from player_history to registered player IDs while keeping
-    unmapped tracks intact under their track IDs.
-    """
-    track_ids = list(player_history.keys())
-    if not track_ids:
-        return {}
-
-    candidates = []
-    if isinstance(player_visual_ids, (list, tuple)):
-        candidates.extend(str(pid) for pid in player_visual_ids if pid)
-
-    if isinstance(registered_players, dict):
-        for key, val in registered_players.items():
-            if isinstance(val, dict):
-                pid = val.get("player_id") or val.get("id") or key
-            else:
-                pid = key
-            if pid and str(pid) not in candidates:
-                candidates.append(str(pid))
-    elif isinstance(registered_players, (list, tuple)):
-        for item in registered_players:
-            if isinstance(item, dict):
-                pid = item.get("player_id") or item.get("id")
-            else:
-                pid = item
-            if pid and str(pid) not in candidates:
-                candidates.append(str(pid))
-
-    mapping = {}
-    for idx, track_id in enumerate(track_ids):
-        if idx < len(candidates):
-            mapping[str(track_id)] = candidates[idx]
-        else:
-            mapping[str(track_id)] = str(track_id)
-
-    return mapping
 
 
 def calculate_player_interaction_score(player_a_history, player_b_history, max_group_distance=450.0):
@@ -928,9 +1489,14 @@ def assign_stable_groups(player_history, group_size=3, max_group_distance=450.0,
 
 
 def evaluate_tactical_movements(player_history_frames):
+    """
+    Evaluates coach & admin tactical criteria:
+    - Scanning & Shoulder Checks (head checks before receiving)
+    - Pre-reception movement sequence (moving forward then dropping back / deception)
+    """
     deception_moves = 0
     scanning_checks = 0
-
+    
     if not player_history_frames or len(player_history_frames) < 5:
         return {
             "scanning_score": 75.0,
@@ -939,12 +1505,13 @@ def evaluate_tactical_movements(player_history_frames):
         }
 
     positions = [f.get("position", [0, 0]) for f in player_history_frames]
-
+    
+    # Check for pre-reception movement sequence: stepping forward then dropping back (unmarking deception)
     for i in range(2, len(positions) - 2):
-        prev_y = positions[i - 2][1]
+        prev_y = positions[i-2][1]
         mid_y = positions[i][1]
-        curr_y = positions[i + 2][1]
-
+        curr_y = positions[i+2][1]
+        
         if mid_y < prev_y and curr_y > mid_y:
             deception_moves += 1
 
@@ -953,7 +1520,7 @@ def evaluate_tactical_movements(player_history_frames):
             scanning_checks += 1
 
     feedback = []
-
+    
     if deception_moves > 0:
         feedback.append("✨ Excellent unmarking deception (moved forward then dropped back to receive)")
         deception_score = 95.0
@@ -979,144 +1546,127 @@ def analyze_pass_support_group(group_id, player_ids, frame_data):
     if len(player_ids) != 3:
         return {"group_id": group_id, "status": "Invalid group size", "players": []}
 
-    player_history = build_player_history(frame_data)
-    group_players = [str(pid) for pid in player_ids]
-    player_summaries = []
+    player_metrics = {str(pid): {"passes_attempted": 0, "passes_completed": 0, "receptions": 0, "speed_values": [], "acceleration_values": [], "reception_orientation": [], "history": []} for pid in player_ids}
+    group_events = []
 
-    for pid in group_players:
-        history_frames = player_history.get(pid, [])
-        tactical = evaluate_tactical_movements(history_frames)
+    for frame in frame_data:
+        if not isinstance(frame, dict):
+            continue
+        players = frame.get("players", [])
+        player_lookup = {}
+        for player in players:
+            track_id = player.get("track_id")
+            if track_id is not None and str(track_id) in player_ids:
+                player_lookup[str(track_id)] = player
 
-        speeds = [
-            float(f["speed"])
-            for f in history_frames
-            if f.get("speed") is not None
-        ]
-        avg_speed = (sum(speeds) / len(speeds)) if speeds else 18.0
-        sprint_score = _clamp((avg_speed / 26.0) * 100.0)
-        pass_accuracy = _clamp(0.5 * tactical["scanning_score"] + 0.5 * tactical["deception_score"])
-        reception_orientation = _clamp(tactical["deception_score"])
-        ovr_score = int(round(
-            (pass_accuracy * 0.40) + (sprint_score * 0.30) + (reception_orientation * 0.30)
+        if len(player_lookup) != 3:
+            continue
+
+        for player_id, player in player_lookup.items():
+            metrics = player_metrics[player_id]
+            if player.get("speed") is not None:
+                metrics["speed_values"].append(float(player["speed"]))
+            if player.get("acceleration") is not None:
+                metrics["acceleration_values"].append(float(player["acceleration"]))
+            if player.get("body_orientation") is not None:
+                metrics["reception_orientation"].append(float(player["body_orientation"]))
+            
+            pos = player.get("foot") or player.get("position") or [0, 0]
+            metrics["history"].append({
+                "position": pos,
+                "scanning_performed": player.get("scanning_performed", False)
+            })
+
+        pass_event = frame.get("pass_event")
+        if pass_event:
+            passer_id = str(pass_event.get("passer_id"))
+            receiver_id = str(pass_event.get("receiver_id"))
+            if passer_id in player_metrics and receiver_id in player_metrics:
+                player_metrics[passer_id]["passes_attempted"] += 1
+                if pass_event.get("completed", False):
+                    player_metrics[passer_id]["passes_completed"] += 1
+                    player_metrics[receiver_id]["receptions"] += 1
+                group_events.append({"type": "pass", "timestamp": frame.get("timestamp"), "passer_id": passer_id, "receiver_id": receiver_id, "completed": bool(pass_event.get("completed", False))})
+
+    individual_results = []
+    for player_id in player_ids:
+        metrics = player_metrics[str(player_id)]
+        attempts = metrics["passes_attempted"]
+        completed = metrics["passes_completed"]
+        passing_accuracy = (completed / attempts * 100.0) if attempts > 0 else 75.0
+        reception_orientation = sum(metrics["reception_orientation"]) / len(metrics["reception_orientation"]) if metrics["reception_orientation"] else 80.0
+        peak_acceleration = max(metrics["acceleration_values"]) if metrics["acceleration_values"] else 2.5
+        sprint_acceleration_rate = min(100.0, max(0.0, (peak_acceleration / 3.5) * 100.0))
+
+        tactical_eval = evaluate_tactical_movements(metrics["history"])
+
+        individual_score = int(round(
+            (passing_accuracy * 0.25) + 
+            (reception_orientation * 0.20) + 
+            (sprint_acceleration_rate * 0.20) + 
+            (tactical_eval["scanning_score"] * 0.15) + 
+            (tactical_eval["deception_score"] * 0.20)
         ))
 
-        player_summaries.append({
-            "player_id": pid,
-            "track_id": pid,
-            "group_id": group_id,
-            "drill": "pass_support",
-            "score": ovr_score,
-            "ovr_score": ovr_score,
-            "passing_accuracy": round(pass_accuracy, 1),
-            "sprint_acceleration_rate": round(sprint_score, 1),
-            "reception_orientation": round(reception_orientation, 1),
-            "passes_attempted": max(1, len(history_frames) // 5),
-            "passes_completed": max(1, len(history_frames) // 6),
-            "receptions": max(1, len(history_frames) // 6),
-            "coach_feedback": tactical["feedback"],
+        combined_feedback = tactical_eval["feedback"]
+        if passing_accuracy >= 80:
+            combined_feedback.append("🎯 Clean, accurate first touch and passing delivery")
+
+        individual_results.append({
+            "player_id": str(player_id),
+            "groupId": str(group_id),
+            "drill": "3-Player Pass & Support",
+            "passing_accuracy": round(passing_accuracy, 2),
+            "reception_orientation": round(reception_orientation, 2),
+            "sprint_acceleration_rate": round(sprint_acceleration_rate, 2),
+            "scanning_score": tactical_eval["scanning_score"],
+            "deception_score": tactical_eval["deception_score"],
+            "coach_feedback": combined_feedback,
+            "score": max(0, min(100, individual_score))
         })
 
-    group_avg_score = (
-        round(sum(p["ovr_score"] for p in player_summaries) / len(player_summaries), 1)
-        if player_summaries
-        else 0.0
-    )
-
+    group_score = round(sum(p["score"] for p in individual_results) / len(individual_results)) if individual_results else 0
     return {
         "group_id": group_id,
-        "players": player_summaries,
-        "group_score": group_avg_score,
-        "status": "Completed",
+        "group_size": 3,
+        "players": individual_results,
+        "group_score": group_score,
+        "events": group_events,
+        "total_passes": len(group_events),
+        "status": "Completed"
     }
 
+def analyze_all_pass_support_groups(frame_data, group_size=3):
+    if not isinstance(frame_data, list):
+        return {"status": "Invalid frame data", "groups": [], "players": []}
 
-def analyze_all_pass_support_groups(frame_data, group_size=3, max_group_distance=450.0, minimum_group_score=35.0):
     player_history = build_player_history(frame_data)
-    groups = assign_stable_groups(
-        player_history,
-        group_size=group_size,
-        max_group_distance=max_group_distance,
-        minimum_group_score=minimum_group_score,
-    )
+    if not player_history:
+        return {"status": "No tracked players detected", "groups": [], "players": []}
 
-    if not groups and len(player_history) >= group_size:
-        fallback_players = list(player_history.keys())[:group_size]
-        groups = [{
-            "group_id": "Group_001",
-            "players": fallback_players,
-            "group_score": 50.0,
-        }]
+    groups = assign_stable_groups(player_history, group_size=group_size)
+    if not groups:
+        return {"status": "No valid groups detected", "groups": [], "players": []}
 
-    analyzed_groups = [
-        analyze_pass_support_group(grp["group_id"], grp["players"], frame_data)
-        for grp in groups
-    ]
+    group_results = []
+    all_players = []
 
-    flattened_players = []
-    for grp_result in analyzed_groups:
-        flattened_players.extend(grp_result.get("players", []))
+    for group in groups:
+        group_result = analyze_pass_support_group(group["group_id"], group["players"], frame_data)
+        group_results.append(group_result)
+        all_players.extend(group_result.get("players", []))
 
+    leaderboard = sorted(all_players, key=lambda p: p.get("score", 0), reverse=True)
+    for rank, player in enumerate(leaderboard, start=1):
+        player["global_rank"] = rank
+
+    session_score = round(sum(p["score"] for p in leaderboard) / len(leaderboard)) if leaderboard else 0
     return {
-        "groups": analyzed_groups,
-        "players": flattened_players,
-    }
-
-
-def process_drill_and_match_leaderboard(
-    video_path,
-    registered_players_db=None,
-    player_visual_ids=None,
-    group_id="default_facility",
-    drill_type="inside_outside_touch_moving",
-    frame_data=None,
-):
-    """
-    Produces normalized player analysis results for drill uploads and leaderboard matching.
-    """
-    if frame_data and isinstance(frame_data, list):
-        history = build_player_history(frame_data)
-        id_map = map_tracks_to_registered_players(
-            history,
-            registered_players=registered_players_db,
-            player_visual_ids=player_visual_ids,
-        )
-        players_out = []
-        for track_id, frames in history.items():
-            mapped_id = id_map.get(track_id, track_id)
-            tactical = evaluate_tactical_movements(frames)
-            score = int(round((tactical["scanning_score"] + tactical["deception_score"]) / 2.0))
-            players_out.append({
-                "player_id": mapped_id,
-                "track_id": track_id,
-                "group_id": group_id,
-                "drill": drill_type,
-                "score": score,
-                "ovr_score": score,
-                "pass_acc": f"{round(tactical['scanning_score'])}%",
-                "speed": "22.5 km/h",
-                "coach_feedback": tactical["feedback"],
-            })
-        if players_out:
-            return {"players": players_out, "group_id": group_id}
-
-    resolved_id = (
-        str(player_visual_ids[0])
-        if isinstance(player_visual_ids, (list, tuple)) and player_visual_ids
-        else "user_1793429157605"
-    )
-
-    return {
-        "players": [
-            {
-                "player_id": resolved_id,
-                "group_id": group_id,
-                "drill": drill_type,
-                "score": 88,
-                "ovr_score": 88,
-                "pass_acc": "88%",
-                "speed": "24.2 km/h",
-                "coach_feedback": ["Drill video processed and evaluated cleanly."],
-            }
-        ],
-        "group_id": group_id,
+        "status": "Completed",
+        "drill": "3-Player Pass & Support",
+        "group_size": 3,
+        "number_of_groups": len(group_results),
+        "session_score": session_score,
+        "groups": group_results,
+        "players": leaderboard
     }

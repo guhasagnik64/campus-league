@@ -3,6 +3,11 @@ import shutil
 import tempfile
 import sqlite3
 import json
+import sys
+import time
+import uuid
+import threading
+import subprocess
 import socketio
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -118,6 +123,76 @@ def _cleanup_temp_video(video_path: str | None):
         except OSError:
             pass
 # =====================================================================
+# DRILL ENGINE SELECTION + BACKGROUND ANALYSIS JOBS
+# =====================================================================
+DRILL_JOBS = {}                      # job_id -> {"status", "result", "message", "created"}
+analysis_lock = threading.Semaphore(1)   # one video analysis at a time (each loads the AI models)
+DRIBBLE_TIMEOUT_SEC = 40 * 60
+
+
+def is_dribbling_drill(drill_id):
+    """Cone / slalom / dribbling drills use the real ball-and-cone analysis (dribble_analysis.py).
+    Pass drills stay on the original engine."""
+    d = (drill_id or "").lower()
+    if "pass" in d:
+        return False
+    return any(key in d for key in ("dribbl", "slalom", "outside_cut", "ft_foot", "cone"))
+
+
+def _prune_jobs(keep=50):
+    if len(DRILL_JOBS) > keep:
+        for old_id in sorted(DRILL_JOBS, key=lambda j: DRILL_JOBS[j].get("created", 0))[:-keep]:
+            DRILL_JOBS.pop(old_id, None)
+
+
+def _run_dribble_job(job_id, video_path, drill_id, tenant_id, player_id, player_name):
+    """Runs dribble_analysis.py and stores an honest result (complete / no_data / failed)."""
+    out_path = os.path.join(tempfile.gettempdir(), f"dribble_{job_id}.json")
+    cmd = [
+        sys.executable, "dribble_analysis.py",
+        "--video", video_path,
+        "--drill_name", drill_id,
+        "--tenant_id", tenant_id,
+        "--entity_id", player_id,
+        "--player", player_name,
+        "--out", out_path,
+    ]
+    job = DRILL_JOBS[job_id]
+    try:
+        with analysis_lock:
+            print(f"--> [DRIBBLE JOB {job_id}] started: {drill_id} for {player_id}", flush=True)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=DRIBBLE_TIMEOUT_SEC)
+        if proc.stdout:
+            print(proc.stdout[-4000:], flush=True)
+        payload = None
+        if os.path.exists(out_path):
+            with open(out_path) as f:
+                payload = json.load(f)
+        if payload and payload.get("status") == "complete":
+            job.update(status="complete", result=payload["result"])
+        elif payload and payload.get("status") == "no_data":
+            job.update(status="no_data", message=payload.get("message", "No dribbling was detected."))
+        elif payload and payload.get("status") == "failed":
+            job.update(status="failed", message=payload.get("error", "Analysis failed."))
+        else:
+            hint = " (the process was killed, usually out of memory)" if proc.returncode == -9 else ""
+            print(f"[DRIBBLE JOB {job_id}] no result file, exit code {proc.returncode}: {proc.stderr[-2000:]}", flush=True)
+            job.update(status="failed", message=f"Analysis stopped unexpectedly{hint}.")
+    except subprocess.TimeoutExpired:
+        job.update(status="failed", message="Analysis took too long and was stopped.")
+    except Exception as err:
+        print(f"[DRIBBLE JOB {job_id}] error: {err}", flush=True)
+        job.update(status="failed", message=f"Analysis error: {err}")
+    finally:
+        _cleanup_temp_video(video_path)
+        if os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+
+
+# =====================================================================
 # /api/upload-drill & /api/upload-analysis ENDPOINTS:
 # =====================================================================
 @app.post("/api/upload-drill")
@@ -132,60 +207,117 @@ async def upload_analysis(
 ):
     global LEADERBOARD_CACHE, GROUP_LEADERBOARD_CACHE
     video_path = None
+    keep_video = False   # a background job deletes the video itself when it finishes
     try:
         temp_dir = tempfile.gettempdir()
-        safe_name = os.path.basename(file.filename or "drill_upload.mp4")
+        safe_name = f"{uuid.uuid4().hex[:8]}_{os.path.basename(file.filename or 'drill_upload.mp4')}"
         video_path = os.path.join(temp_dir, safe_name)
-        
+
         with open(video_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
-        print(f"--> [LOCAL ANALYSIS] Processing uploaded file: {video_path} for Drill: {drillType}, Player: {playerId}", flush=True)
+        resolved_drill_name = drillName or drillType.replace("_", " ").title()
+        print(f"--> [UPLOAD] {video_path} for drill: {drillType}, player: {playerId}", flush=True)
 
+        # ---- Dribbling / cone drills: real ball, foot and cone analysis, run as a background job ----
+        if is_dribbling_drill(drillType):
+            job_id = uuid.uuid4().hex[:12]
+            DRILL_JOBS[job_id] = {"status": "processing", "created": time.time()}
+            _prune_jobs()
+            keep_video = True
+            threading.Thread(
+                target=_run_dribble_job,
+                args=(job_id, video_path, drillType, groupId, playerId, playerName),
+                daemon=True,
+            ).start()
+            return {
+                "success": True,
+                "status": "processing",
+                "job_id": job_id,
+                "drill_type": drillType,
+                "drill_name": resolved_drill_name,
+                "message": "Video received. Analysis is running."
+            }
+
+        # ---- Other drills: original engine, told which drill it is analysing and which player ----
         results = process_drill_and_match_leaderboard(
             video_path=video_path,
             registered_players_db=REGISTERED_PLAYERS_DB,
             player_visual_ids=[playerId],
-            group_id=groupId
+            group_id=groupId,
+            drill_title=drillType,
+            target_player_id=playerId
         )
 
-        # 💡 DYNAMIC EXTRACTION: Pull real metrics from CV results if available, with safe fallbacks
-        top_player = {}
-        if results and isinstance(results, dict) and results.get("players"):
-            # Find matching player by playerId, or fallback to the top ranked player
-            matched = next((p for p in results["players"] if str(p.get("player_id")) == str(playerId)), None)
-            top_player = matched or results["players"][0]
+        players = results.get("players") if isinstance(results, dict) else None
+        if not players:
+            return {
+                "success": False,
+                "status": "no_data",
+                "message": "No player could be tracked in this video, so no results were produced.",
+                "drill_type": drillType,
+                "drill_name": resolved_drill_name
+            }
 
-        actual_score = top_player.get("ovr_score", 88)
-        actual_speed = top_player.get("speed", "24.2 km/h")
-        actual_pass = top_player.get("pass_acc", "88%")
-        resolved_drill_name = drillName or drillType.replace("_", " ").title()
+        matched = next((p for p in players if str(p.get("player_id")) == str(playerId)), None)
+        top_player = matched or players[0]
+
+        score = top_player.get("ovr_score")
+        raw_speed = top_player.get("raw_speed")
+        display_metrics = []
+        if raw_speed is not None:
+            display_metrics.append({"label": "Speed (estimated)", "value": f"{raw_speed} km/h"})
+        if "pass" in drillType.lower() and top_player.get("raw_pass_acc") is not None:
+            display_metrics.append({"label": "Pass accuracy", "value": f"{top_player['raw_pass_acc']}%"})
 
         scorecard_entry = {
             "player_id": playerId,
             "name": playerName,
             "drillName": resolved_drill_name,
-            "ovr_score": actual_score,
-            "pass_accuracy": actual_pass,
-            "speed": actual_speed,
+            "ovr_score": score,
+            "pass_accuracy": top_player.get("pass_acc") if "pass" in drillType.lower() else None,
+            "speed": top_player.get("speed"),
             "createdAt": "Just now"
         }
-
-        LEADERBOARD_CACHE.append(scorecard_entry)
-        GROUP_LEADERBOARD_CACHE.setdefault(groupId, []).append(scorecard_entry)
+        if score is not None and matched is not None:
+            LEADERBOARD_CACHE.append(scorecard_entry)
+            GROUP_LEADERBOARD_CACHE.setdefault(groupId, []).append(scorecard_entry)
 
         return {
             "success": True,
-            "status": "success",
-            "message": "Video successfully analysed and scorecard generated",
+            "status": "complete",
+            "message": "Video analysed",
             "analytics": results,
-            "scorecard": scorecard_entry
+            "scorecard": scorecard_entry,
+            "result": {
+                "drill_type": drillType,
+                "drill_name": resolved_drill_name,
+                "player_id": playerId,
+                "player_name": playerName,
+                "score": score,
+                "display_metrics": display_metrics,
+                "rule_evaluations": [],
+                "coach_feedback": top_player.get("coach_feedback", []),
+                "reliability": "normal",
+                "identity_confirmed": matched is not None,
+                "tracking": {"players_tracked": len(players)}
+            }
         }
     except Exception as e:
         print(f"⚠️ [UPLOAD-ANALYSIS ERROR]: {e}", flush=True)
         raise HTTPException(status_code=500, detail=str(e))
     finally:
-        _cleanup_temp_video(video_path)
+        if not keep_video:
+            _cleanup_temp_video(video_path)
+
+
+@app.get("/api/drill-result/{job_id}")
+async def drill_result(job_id: str):
+    job = DRILL_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Result not found (the server may have restarted). Upload the video again.")
+    return {k: v for k, v in job.items() if k != "created"} | {"job_id": job_id}
+
 
 # 1. Attire / Kit Profile Registration
 @app.post("/api/upload")
@@ -291,18 +423,17 @@ async def process_video(
         for crop_id, profile in roster_mapping.items():
             if crop_id not in REGISTERED_PLAYERS_DB:
                 REGISTERED_PLAYERS_DB[crop_id] = profile
-        # ---------------------------------s
+        # ---------------------------------
 
         visual_ids = list(roster_mapping.keys())
 
-       results = process_drill_and_match_leaderboard(
-           video_path=video_path,
-           registered_players_db=REGISTERED_PLAYERS_DB,
-           player_visual_ids=visual_ids,
-           group_id=groupId,
-           target_player_id=playerId,
-           drill_title=drillType
-     )
+        results = process_drill_and_match_leaderboard(
+            video_path=video_path,
+            registered_players_db=REGISTERED_PLAYERS_DB,
+            player_visual_ids=visual_ids,
+            group_id=groupId,
+            target_player_id=playerId # 👈 Ensure the user ID is explicitly forwarded here
+        )
 
         # Extract player data dynamically and normalize scores
         raw_list = results.get("players", []) if isinstance(results, dict) and "players" in results else (results if isinstance(results, list) else [results])
@@ -407,17 +538,26 @@ async def get_player_scorecard(player_id: str):
             matched_player = item
             break
 
-    ovr = matched_player.get("ovr_score", 82) if matched_player else 82
-    speed = matched_player.get("speed", "22.4 km/h") if matched_player else "22.4 km/h"
+    if not matched_player:
+        return {
+            "success": True,
+            "has_data": False,
+            "player_id": player_id,
+            "scorecard": None,
+            "recent_drills": LEADERBOARD_CACHE[-5:] if LEADERBOARD_CACHE else []
+        }
 
+    ovr = matched_player.get("ovr_score")
     return {
         "success": True,
+        "has_data": True,
         "player_id": player_id,
-        "player_name": matched_player.get("name", player_id) if matched_player else player_id,
+        "player_name": matched_player.get("name", player_id),
         "overall_rating": ovr,
-        "top_speed": speed,
-        "technical_score": f"{ovr} / 100",
-        "pass_accuracy": matched_player.get("pass_acc", "85%") if matched_player else "85%",
+        "top_speed": matched_player.get("speed"),
+        "technical_score": f"{ovr} / 100" if ovr is not None else None,
+        "pass_accuracy": matched_player.get("pass_acc"),
+        "scorecard": matched_player,
         "recent_drills": LEADERBOARD_CACHE[-5:] if LEADERBOARD_CACHE else []
     }
 
