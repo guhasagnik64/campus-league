@@ -78,7 +78,7 @@ export default function AdminConsole({ selectedPlayerId = 'PLAYER_1', onPlayerRa
     formData.append('player_id', selectedPlayerId); // Pass selected player for dynamic rating
 
     try {
-      const response = await fetch('http://localhost:8000/api/admin/analyze', {
+      const response = await fetch(`${window.location.origin}/api/admin/analyze`, {
         method: 'POST',
         body: formData,
       });

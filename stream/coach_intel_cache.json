@@ -3,10 +3,55 @@
     "coachReport": "Match Telemetry Complete. Share to Campus Feed before the countdown expires!",
     "sessionPoints": 250,
     "tenant_id": "default_facility",
-    "createdAt": "2026-11-13T17:41:17.101282+00:00Z",
-    "expiresAt": "2026-11-13T20:41:17.101282+00:00Z",
-    "isPublished": false,
+    "createdAt": "2026-11-28T19:10:37.854885Z",
+    "expiresAt": "2026-11-28T22:10:37.854885Z",
+    "isPublished": true,
     "individualPortals": {
+        "Player_16": {
+            "metadata": {
+                "topSpeed": "36.0 km/h",
+                "finalScore": 89.0,
+                "retention": "Active",
+                "position": "Futsal Player"
+            },
+            "content": "Touch Quality: Takeover. Session analysed. Keep building on your touch and movement."
+        },
+        "Player_12": {
+            "metadata": {
+                "topSpeed": "36.0 km/h",
+                "finalScore": 89.0,
+                "retention": "Active",
+                "position": "Futsal Player"
+            },
+            "content": "Touch Quality: Pass Support. Session analysed. Keep building on your touch and movement."
+        },
+        "user_1795713887288": {
+            "metadata": {
+                "topSpeed": "100.0 km/h",
+                "finalScore": 73.0,
+                "retention": "Active",
+                "position": "Futsal Player"
+            },
+            "content": "Touch Quality: Ft Foot Outside Cut. \u26a0\ufe0f Ball close to the feet on only 61% of dribbling frames | \u26a0\ufe0f Ball pushed too far ahead 5 time(s) | \ud83c\udfaf 7/8 cones cleared, no cones touched | \u23f1 0.92 cones per second through the slalom | \ud83e\uddb6 Left-foot usage: 43% (6/14 touches)"
+        },
+        "Player_21": {
+            "metadata": {
+                "topSpeed": "36.0 km/h",
+                "finalScore": 89.0,
+                "retention": "Active",
+                "position": "Futsal Player"
+            },
+            "content": "Touch Quality: Pass Support. Session analysed. Keep building on your touch and movement."
+        },
+        "user_1795608043091": {
+            "metadata": {
+                "topSpeed": "36.0 km/h",
+                "finalScore": 89.0,
+                "retention": "Active",
+                "position": "Futsal Player"
+            },
+            "content": "Touch Quality: Pass Support. Session analysed. Keep building on your touch and movement."
+        },
         "Player_95": {
             "metadata": {
                 "topSpeed": "9.5 km/h",
@@ -33,69 +78,6 @@
                 "position": "Futsal Player"
             },
             "content": "Touch Quality: Left Foot Outside Cut Slalom. Peak Sprint: 15.5 km/h | Competitive Index: 33.2"
-        },
-        "Player_92": {
-            "metadata": {
-                "topSpeed": "0.0 km/h",
-                "finalScore": 70.0,
-                "retention": "Active",
-                "position": "Futsal Player"
-            },
-            "content": "Touch Quality: Left Foot Outside Cut Slalom. Peak Sprint: 0.0 km/h | Competitive Index: 0.0"
-        },
-        "Player_91": {
-            "metadata": {
-                "topSpeed": "7.7 km/h",
-                "finalScore": 76.0,
-                "retention": "Active",
-                "position": "Futsal Player"
-            },
-            "content": "Touch Quality: Left Foot Outside Cut Slalom. Peak Sprint: 7.7 km/h | Competitive Index: 11.6"
-        },
-        "Player_89": {
-            "metadata": {
-                "topSpeed": "5.6 km/h",
-                "finalScore": 74.0,
-                "retention": "Active",
-                "position": "Futsal Player"
-            },
-            "content": "Touch Quality: Left Foot Outside Cut Slalom. Peak Sprint: 5.6 km/h | Competitive Index: 8.4"
-        },
-        "Player_88": {
-            "metadata": {
-                "topSpeed": "9.9 km/h",
-                "finalScore": 77.0,
-                "retention": "Active",
-                "position": "Futsal Player"
-            },
-            "content": "Touch Quality: Left Foot Outside Cut Slalom. Peak Sprint: 9.9 km/h | Competitive Index: 14.9"
-        },
-        "Player_83": {
-            "metadata": {
-                "topSpeed": "4.9 km/h",
-                "finalScore": 73.0,
-                "retention": "Active",
-                "position": "Futsal Player"
-            },
-            "content": "Touch Quality: Left Foot Outside Cut Slalom. Peak Sprint: 4.9 km/h | Competitive Index: 7.4"
-        },
-        "Player_82": {
-            "metadata": {
-                "topSpeed": "7.0 km/h",
-                "finalScore": 75.0,
-                "retention": "Active",
-                "position": "Futsal Player"
-            },
-            "content": "Touch Quality: Left Foot Outside Cut Slalom. Peak Sprint: 7.0 km/h | Competitive Index: 10.5"
-        },
-        "Player_81": {
-            "metadata": {
-                "topSpeed": "36.0 km/h",
-                "finalScore": 99.0,
-                "retention": "Active",
-                "position": "Futsal Player"
-            },
-            "content": "Touch Quality: Left Foot Outside Cut Slalom. Peak Sprint: 36.0 km/h | Competitive Index: 64.0"
         }
     },
     "feedActivities": [

@@ -26,7 +26,7 @@ import CoachPortfolioCV from './components/CoachPortfolioCV';
 import DailyReport from './components/DailyReport';
 import GlobalCampusLeaderboard from './components/GlobalCampusLeaderboard';
 import PlayerProfileScorecard from './components/PlayerProfileScorecard';
-const BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || window.location.origin;
 
 // Waits for a background drill analysis to finish and returns the server's final answer.
 // Never invents a result: if the server cannot be reached or loses the job, it says so.
@@ -109,7 +109,7 @@ function StudentAttireUploader({ user, tenantId = "default_facility", sessionDat
     }
 
     try {
-      const UPLOAD_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const UPLOAD_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || window.location.origin;
 
       const uploadUrl = `${UPLOAD_BASE_URL}/api/upload?tenant_id=${encodeURIComponent(tenantToUse)}`;
 
@@ -418,7 +418,7 @@ const [groupRoster, setGroupRoster] = useState([
 
     try {
       // 2. Updated port from 8002 to active port 8000 via environment or fallback
-      const UPLOAD_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const UPLOAD_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || window.location.origin;
       const response = await fetch(`${UPLOAD_BASE_URL}/api/process-group-drill`, {
         method: 'POST',
         body: formData,
@@ -784,7 +784,7 @@ const handleLaunchAnalysis = async () => {
       formData.append("groupId", groupId || "default_facility");
       formData.append("coachId", user?.coachName || "Coach Tamal");
 
-      const UPLOAD_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const UPLOAD_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || window.location.origin;
       const baseReport = {
         drill_type: selectedDrill,
         drill_name: activeDrillName,

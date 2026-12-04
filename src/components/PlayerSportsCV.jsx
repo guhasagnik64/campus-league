@@ -8,7 +8,7 @@ export default function PlayerSportsCV({ playerProfile: incomingProfile, player 
   useEffect(() => {
     const fetchPlayerProfile = async () => {
       try {
-        const res = await fetch('http://localhost:8000/api/player-profile');
+        const res = await fetch(`${window.location.origin}/api/player-profile`);
         const data = await res.json();
         if (data && data.status !== 'no_data') {
           setProfileData(data);

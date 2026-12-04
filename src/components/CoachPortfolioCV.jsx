@@ -47,7 +47,7 @@ export default function CoachPortfolioCV({ coachProfile, profile, coach, onClose
   useEffect(() => {
     const API_BASE = (typeof process !== 'undefined' && process.env?.REACT_APP_API_URL) 
   || (import.meta.env && import.meta.env.VITE_API_URL) 
-  || 'http://localhost:8000';
+  || window.location.origin;
     const fetchLiveTelemetry = async () => {
       try {
        const res = await fetch(`${API_BASE}/api/coach/portfolio`);
