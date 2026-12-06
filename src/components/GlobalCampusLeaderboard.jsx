@@ -6,9 +6,13 @@ import React, {
 } from "react";
 
 import { useNavigate } from "react-router-dom";
+import { io } from "socket.io-client";
 import { AVAILABLE_DRILLS } from "../utils/drills";
 
-const API_BASE_URL = "https://campus-league-7sfl.onrender.com";
+const API_BASE_URL =
+  typeof window !== "undefined" && window.location?.origin
+    ? window.location.origin
+    : "https://campus-league-7sfl.onrender.com";
 
 export default function GlobalCampusLeaderboard({
   onSelectPlayer,
@@ -131,17 +135,17 @@ export default function GlobalCampusLeaderboard({
           ];
         }
 
-        // Case 3: Flat array of player records directly from /api/leaderboard
+        // Case 3: Flat array of player records directly from /api/leaderboard or /api/v1/league/leaderboard
         if (Array.isArray(rawPayload)) {
           const sessionsMap = {};
 
           rawPayload.forEach((player) => {
             const rawDrill = player.drill_type || player.drillType || player.drill_id || player.drillName || "left_foot_slalom";
-            
+
             if (!sessionsMap[rawDrill]) {
               sessionsMap[rawDrill] = {
                 drill_id: rawDrill,
-                drill_name: player.drillName || player.drill_name || "Left Foot Outside Cut Slalom",
+                drill_name: player.drillName || player.drill_name || rawDrill,
                 date: player.date || player.created_at || player.createdAt || todayDateStr,
                 players: []
               };
@@ -223,21 +227,16 @@ export default function GlobalCampusLeaderboard({
         setIsRefreshing(true);
 
         try {
-         let endpoint = `${API_BASE_URL}/api/v1/league/leaderboard`;
-
-          if (activeTab === "group") {
-            endpoint +=
-              `&group_id=${encodeURIComponent(
-                selectedGroup
-              )}`;
+          const params = new URLSearchParams({ type: activeTab });
+          if (activeTab === "group" && selectedGroup) {
+            params.set("group_id", selectedGroup);
           }
 
-           const response  =
-            await fetch(endpoint);
+          const endpoint = `${API_BASE_URL}/api/v1/league/leaderboard?${params.toString()}`;
+          const response = await fetch(endpoint);
 
           if (response.ok) {
-            const data =
-              await response.json();
+            const data = await response.json();
 
             const rawContent =
               data.leaderboard ||
@@ -306,7 +305,6 @@ export default function GlobalCampusLeaderboard({
       [
         activeTab,
         selectedGroup,
-        todayDateStr,
         normalizePayloadToSessions,
         extractFilterOptions,
       ]
@@ -314,6 +312,23 @@ export default function GlobalCampusLeaderboard({
 
   useEffect(() => {
     fetchLeaderboard(true);
+  }, [fetchLeaderboard]);
+
+  useEffect(() => {
+    const socket = io(API_BASE_URL, {
+      transports: ["websocket", "polling"],
+    });
+
+    const handleTelemetryUpdate = () => {
+      fetchLeaderboard(false);
+    };
+
+    socket.on("ui_telemetry_broadcast", handleTelemetryUpdate);
+
+    return () => {
+      socket.off("ui_telemetry_broadcast", handleTelemetryUpdate);
+      socket.disconnect();
+    };
   }, [fetchLeaderboard]);
 
   const filteredSessions =
@@ -329,11 +344,6 @@ export default function GlobalCampusLeaderboard({
             session.drill_name ||
             session.drill_id ||
             "Completed Drill";
-
-          const sessionDrillId =
-            session.drill_id ||
-            session.drill_name ||
-            "";
 
           const normalizedSessionDrill = String(sessionDrillName).toLowerCase().replace(/[_-\s]/g, "");
           const normalizedSelectedDrill = String(selectedDrillType).toLowerCase().replace(/[_-\s]/g, "");
@@ -693,8 +703,9 @@ export default function GlobalCampusLeaderboard({
                               return (
                                 <tr
                                   key={
-                                    playerId ||
-                                    `${sIdx}-${pIdx}`
+                                    playerId
+                                      ? `${sIdx}-${playerId}-${pIdx}`
+                                      : `${sIdx}-${pIdx}`
                                   }
                                   onClick={() =>
                                     handlePlayerRowClick(

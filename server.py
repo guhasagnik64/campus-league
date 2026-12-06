@@ -122,6 +122,82 @@ def _cleanup_temp_video(video_path: str | None):
             os.remove(video_path)
         except OSError:
             pass
+
+
+def _record_players_to_leaderboard(
+    players: list[dict],
+    group_id: str,
+    drill_type: str,
+    drill_name: str,
+    requested_player_id: str,
+    requested_player_name: str,
+):
+    """Upserts all tracked players from video analysis into LEADERBOARD_CACHE and GROUP_LEADERBOARD_CACHE."""
+    global LEADERBOARD_CACHE, GROUP_LEADERBOARD_CACHE
+
+    is_pass_drill = "pass" in (drill_type or "").lower()
+    active_group = group_id or "default_group"
+    primary_entry = None
+
+    for idx, p in enumerate(players):
+        if not isinstance(p, dict):
+            continue
+
+        raw_pid = p.get("player_id")
+        p_id = str(raw_pid) if raw_pid else (
+            str(requested_player_id) if idx == 0 else f"Crop_{idx + 1:03d}"
+        )
+
+        default_name = (
+            requested_player_name
+            if p_id == str(requested_player_id)
+            else f"Player #{idx + 1}"
+        )
+        p_name = p.get("name") or default_name
+        p_score = p.get("ovr_score") if p.get("ovr_score") is not None else p.get("score")
+
+        if p_score is None:
+            continue
+
+        entry = {
+            "player_id": p_id,
+            "name": p_name,
+            "group_id": p.get("group_id") or active_group,
+            "drill_type": drill_type,
+            "drillName": drill_name,
+            "ovr_score": p_score,
+            "pass_accuracy": p.get("pass_acc") if is_pass_drill else None,
+            "speed": p.get("speed"),
+            "createdAt": "Just now",
+        }
+
+        LEADERBOARD_CACHE = [
+            item for item in LEADERBOARD_CACHE
+            if not (
+                isinstance(item, dict)
+                and item.get("player_id") == p_id
+                and item.get("drillName") == drill_name
+            )
+        ]
+        LEADERBOARD_CACHE.append(entry)
+
+        group_entries = GROUP_LEADERBOARD_CACHE.setdefault(active_group, [])
+        GROUP_LEADERBOARD_CACHE[active_group] = [
+            item for item in group_entries
+            if not (
+                isinstance(item, dict)
+                and item.get("player_id") == p_id
+                and item.get("drillName") == drill_name
+            )
+        ]
+        GROUP_LEADERBOARD_CACHE[active_group].append(entry)
+
+        if p_id == str(requested_player_id) or primary_entry is None:
+            primary_entry = entry
+
+    return primary_entry
+
+
 # =====================================================================
 # DRILL ENGINE SELECTION + BACKGROUND ANALYSIS JOBS
 # =====================================================================
@@ -169,7 +245,32 @@ def _run_dribble_job(job_id, video_path, drill_id, tenant_id, player_id, player_
             with open(out_path) as f:
                 payload = json.load(f)
         if payload and payload.get("status") == "complete":
-            job.update(status="complete", result=payload["result"])
+            result_data = payload["result"]
+            job.update(status="complete", result=result_data)
+            resolved_name = drill_id.replace("_", " ").title()
+            if isinstance(result_data, dict) and isinstance(result_data.get("players"), list):
+                _record_players_to_leaderboard(
+                    players=result_data["players"],
+                    group_id=tenant_id,
+                    drill_type=drill_id,
+                    drill_name=resolved_name,
+                    requested_player_id=player_id,
+                    requested_player_name=player_name,
+                )
+            elif isinstance(result_data, dict):
+                _record_players_to_leaderboard(
+                    players=[{
+                        "player_id": player_id,
+                        "name": player_name,
+                        "ovr_score": result_data.get("score") or result_data.get("ovr_score"),
+                        "speed": result_data.get("speed"),
+                    }],
+                    group_id=tenant_id,
+                    drill_type=drill_id,
+                    drill_name=resolved_name,
+                    requested_player_id=player_id,
+                    requested_player_name=player_name,
+                )
         elif payload and payload.get("status") == "no_data":
             job.update(status="no_data", message=payload.get("message", "No dribbling was detected."))
         elif payload and payload.get("status") == "failed":
@@ -270,7 +371,16 @@ async def upload_analysis(
         if "pass" in drillType.lower() and top_player.get("raw_pass_acc") is not None:
             display_metrics.append({"label": "Pass accuracy", "value": f"{top_player['raw_pass_acc']}%"})
 
-        scorecard_entry = {
+        primary_entry = _record_players_to_leaderboard(
+            players=players,
+            group_id=groupId,
+            drill_type=drillType,
+            drill_name=resolved_drill_name,
+            requested_player_id=playerId,
+            requested_player_name=playerName,
+        )
+
+        scorecard_entry = primary_entry or {
             "player_id": playerId,
             "name": playerName,
             "drillName": resolved_drill_name,
@@ -279,9 +389,6 @@ async def upload_analysis(
             "speed": top_player.get("speed"),
             "createdAt": "Just now"
         }
-        if score is not None and matched is not None:
-            LEADERBOARD_CACHE.append(scorecard_entry)
-            GROUP_LEADERBOARD_CACHE.setdefault(groupId, []).append(scorecard_entry)
 
         return {
             "success": True,
@@ -516,7 +623,9 @@ async def get_player_summary(player_id: str):
 
 # 5. Frontend Endpoint Aliases
 @app.get("/api/v1/league/leaderboard")
-async def get_league_leaderboard(type: str = "global"):
+async def get_league_leaderboard(type: str = "global", group_id: str | None = Query(None)):
+    if group_id:
+        return GROUP_LEADERBOARD_CACHE.get(group_id, [])
     if LEADERBOARD_CACHE:
         return LEADERBOARD_CACHE
     return []
