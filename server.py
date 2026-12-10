@@ -53,7 +53,7 @@ def init_db():
     """Ensures practice_intel.db tables exist on backend startup."""
     conn = sqlite3.connect('practice_intel.db')
     cursor = conn.cursor()
-    
+
     # 1. Individual Drill Log Table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS drill_performances (
@@ -69,7 +69,7 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    
+
     # 2. Daily Group & Player Summary Table (for Daily Reports UI)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS daily_player_summaries (
@@ -82,7 +82,7 @@ def init_db():
             PRIMARY KEY (player_id, group_id, session_date)
         )
     """)
-    
+
     conn.commit()
     conn.close()
 
@@ -93,6 +93,106 @@ init_db()
 REGISTERED_PLAYERS_DB = {}
 LEADERBOARD_CACHE = []
 GROUP_LEADERBOARD_CACHE = {}
+
+ANNOTATED_DIR = os.path.join(tempfile.gettempdir(), "campus_league_annotated")
+os.makedirs(ANNOTATED_DIR, exist_ok=True)
+
+
+def _register_annotated_video(video_path: str | None) -> str | None:
+    if not video_path or not os.path.isfile(video_path):
+        return None
+    base = os.path.basename(video_path)
+    dest = os.path.join(ANNOTATED_DIR, base)
+    if os.path.abspath(os.path.dirname(video_path)) != os.path.abspath(ANNOTATED_DIR):
+        shutil.copy2(video_path, dest)
+    return f"/api/annotated-video/{base}" if os.path.isfile(dest) else None
+
+
+def _parse_numeric(val) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        cleaned = "".join(ch for ch in val if ch.isdigit() or ch == ".")
+        if cleaned:
+            try:
+                return float(cleaned)
+            except ValueError:
+                return None
+    return None
+
+
+def _persist_drill_to_sqlite(
+    player_id: str,
+    group_id: str,
+    drill_type: str,
+    score,
+    speed_val=None,
+    pass_val=None,
+):
+    numeric_score = _parse_numeric(score)
+    if numeric_score is None:
+        return
+    try:
+        conn = sqlite3.connect('practice_intel.db')
+        cursor = conn.cursor()
+        active_group = group_id or 'Group_Alpha'
+        cursor.execute(
+            """
+            INSERT INTO drill_performances
+                (player_id, group_id, drill_type, sprint_accel, pass_accuracy, control_precision, drill_score)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                player_id,
+                active_group,
+                drill_type,
+                _parse_numeric(speed_val),
+                _parse_numeric(pass_val),
+                None,
+                numeric_score,
+            ),
+        )
+        cursor.execute(
+            """
+            SELECT drill_type, drill_score
+            FROM drill_performances
+            WHERE player_id = ? AND group_id = ? AND session_date = CURRENT_DATE
+            """,
+            (player_id, active_group),
+        )
+        today_rows = cursor.fetchall()
+        count = len(today_rows)
+        avg_ovr = round(sum(float(r[1]) for r in today_rows) / count, 1) if count else 0.0
+        summary_json = json.dumps([{"drill": r[0], "score": r[1]} for r in today_rows])
+
+        cursor.execute(
+            """
+            INSERT INTO daily_player_summaries
+                (player_id, group_id, session_date, total_drills_completed, daily_avg_ovr, drills_summary_json)
+            VALUES (?, ?, CURRENT_DATE, ?, ?, ?)
+            ON CONFLICT(player_id, group_id, session_date) DO UPDATE SET
+                total_drills_completed = excluded.total_drills_completed,
+                daily_avg_ovr = excluded.daily_avg_ovr,
+                drills_summary_json = excluded.drills_summary_json
+            """,
+            (player_id, active_group, count, avg_ovr, summary_json),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"⚠️ [SQLITE PERSIST WARNING]: {e}", flush=True)
+
+
+@app.get("/api/annotated-video/{filename}")
+async def get_annotated_video(filename: str):
+    safe_name = os.path.basename(filename)
+    full_path = os.path.join(ANNOTATED_DIR, safe_name)
+    if not os.path.isfile(full_path):
+        raise HTTPException(status_code=404, detail="Annotated video not found")
+    return FileResponse(full_path, media_type="video/mp4")
+
 
 class DrillPayload(BaseModel):
     video_filename: str | None = None
@@ -246,6 +346,11 @@ def _run_dribble_job(job_id, video_path, drill_id, tenant_id, player_id, player_
                 payload = json.load(f)
         if payload and payload.get("status") == "complete":
             result_data = payload["result"]
+            if isinstance(result_data, dict):
+                ann_url = _register_annotated_video(result_data.get("annotated_video_path"))
+                if ann_url:
+                    result_data["annotated_video_url"] = ann_url
+                result_data.setdefault("events", [])
             job.update(status="complete", result=result_data)
             resolved_name = drill_id.replace("_", " ").title()
             if isinstance(result_data, dict) and isinstance(result_data.get("players"), list):
@@ -256,6 +361,15 @@ def _run_dribble_job(job_id, video_path, drill_id, tenant_id, player_id, player_
                     drill_name=resolved_name,
                     requested_player_id=player_id,
                     requested_player_name=player_name,
+                )
+                primary_p = result_data["players"][0] if result_data["players"] else {}
+                _persist_drill_to_sqlite(
+                    player_id=player_id,
+                    group_id=tenant_id,
+                    drill_type=drill_id,
+                    score=primary_p.get("ovr_score") or result_data.get("score"),
+                    speed_val=primary_p.get("raw_speed") or primary_p.get("speed"),
+                    pass_val=primary_p.get("raw_pass_acc") or primary_p.get("pass_acc"),
                 )
             elif isinstance(result_data, dict):
                 _record_players_to_leaderboard(
@@ -270,6 +384,14 @@ def _run_dribble_job(job_id, video_path, drill_id, tenant_id, player_id, player_
                     drill_name=resolved_name,
                     requested_player_id=player_id,
                     requested_player_name=player_name,
+                )
+                _persist_drill_to_sqlite(
+                    player_id=player_id,
+                    group_id=tenant_id,
+                    drill_type=drill_id,
+                    score=result_data.get("score") or result_data.get("ovr_score"),
+                    speed_val=result_data.get("speed"),
+                    pass_val=result_data.get("pass_accuracy"),
                 )
         elif payload and payload.get("status") == "no_data":
             job.update(status="no_data", message=payload.get("message", "No dribbling was detected."))
@@ -380,6 +502,20 @@ async def upload_analysis(
             requested_player_name=playerName,
         )
 
+        _persist_drill_to_sqlite(
+            player_id=playerId,
+            group_id=groupId,
+            drill_type=drillType,
+            score=score,
+            speed_val=raw_speed,
+            pass_val=top_player.get("raw_pass_acc") if "pass" in drillType.lower() else None,
+        )
+
+        annotated_video_url = _register_annotated_video(
+            results.get("annotated_video_path") if isinstance(results, dict) else None
+        )
+        events = results.get("events", []) if isinstance(results, dict) else []
+
         scorecard_entry = primary_entry or {
             "player_id": playerId,
             "name": playerName,
@@ -405,6 +541,8 @@ async def upload_analysis(
                 "display_metrics": display_metrics,
                 "rule_evaluations": [],
                 "coach_feedback": top_player.get("coach_feedback", []),
+                "events": events,
+                "annotated_video_url": annotated_video_url,
                 "reliability": "normal",
                 "identity_confirmed": matched is not None,
                 "tracking": {"players_tracked": len(players)}
@@ -456,7 +594,7 @@ async def register_face(
         }
 
         return {
-            "success": True, 
+            "success": True,
             "status": "success",
             "message": f"Kit profile bound to {active_name}",
             "file_path": saved_path
@@ -476,7 +614,7 @@ async def register_player_photo(
         print(f"--> Registering visual photo embedding for Player ID: {player_id}")
         temp_dir = tempfile.gettempdir()
         saved_path = os.path.join(temp_dir, f"photo_{player_id}_{file.filename}")
-        
+
         with open(saved_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
@@ -513,7 +651,7 @@ async def process_video(
     try:
         temp_dir = tempfile.gettempdir()
         video_path = os.path.join(temp_dir, os.path.basename(file.filename)) if file and file.filename else "3_players_drill_1.mp4"
-        
+
         if file:
             with open(video_path, "wb") as buffer:
                 shutil.copyfileobj(file.file, buffer)
@@ -526,7 +664,7 @@ async def process_video(
             "Crop_002": {"player_id": "P_002", "name": "Rohan"},
             "Crop_003": {"player_id": "P_003", "name": "Karan"}
         }
-        
+
         for crop_id, profile in roster_mapping.items():
             if crop_id not in REGISTERED_PLAYERS_DB:
                 REGISTERED_PLAYERS_DB[crop_id] = profile
@@ -544,7 +682,7 @@ async def process_video(
 
         # Extract player data dynamically and normalize scores
         raw_list = results.get("players", []) if isinstance(results, dict) and "players" in results else (results if isinstance(results, list) else [results])
-        
+
         player_map = {p.get("player_id", f"player_{idx}"): p for idx, p in enumerate(LEADERBOARD_CACHE) if isinstance(p, dict)}
 
         for entry in raw_list:
@@ -568,9 +706,9 @@ async def process_video(
         })
 
         return {
-            "success": True, 
+            "success": True,
             "status": "success",
-            "analytics": results, 
+            "analytics": results,
             "data": results,
             "group_id": target_group
         }
@@ -595,17 +733,17 @@ async def get_player_summary(player_id: str):
     try:
         conn = sqlite3.connect('practice_intel.db')
         cursor = conn.cursor()
-        
+
         cursor.execute("""
-            SELECT session_date, group_id, total_drills_completed, daily_avg_ovr, drills_summary_json 
-            FROM daily_player_summaries 
-            WHERE player_id = ? 
+            SELECT session_date, group_id, total_drills_completed, daily_avg_ovr, drills_summary_json
+            FROM daily_player_summaries
+            WHERE player_id = ?
             ORDER BY session_date DESC
         """, (player_id,))
-        
+
         rows = cursor.fetchall()
         conn.close()
-        
+
         reports = []
         for row in rows:
             reports.append({
@@ -615,7 +753,7 @@ async def get_player_summary(player_id: str):
                 "daily_avg_ovr": row[3],
                 "drills": json.loads(row[4]) if row[4] else []
             })
-            
+
         return {"success": True, "player_id": player_id, "daily_reports": reports}
     except Exception as e:
         print(f"Error fetching player summary: {e}")
@@ -691,15 +829,15 @@ async def serve_root():
 async def catch_all(full_path: str):
     if full_path.startswith("api/"):
         raise HTTPException(status_code=404, detail="API endpoint not found")
-    
+
     file_path = os.path.join(DIST_DIR, full_path)
     if os.path.exists(file_path) and os.path.isfile(file_path):
         return FileResponse(file_path)
-    
+
     index_path = os.path.join(DIST_DIR, "index.html")
     if os.path.exists(index_path):
         return FileResponse(index_path)
-        
+
     return {"status": "Frontend build not found"}
 
 if __name__ == "__main__":

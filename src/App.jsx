@@ -1,6 +1,6 @@
 // src/App.jsx
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { socket } from './socket';
 import { db } from './firebase';
 import { AVAILABLE_DRILLS, DRILL_RULES } from './utils/drills';
@@ -75,7 +75,7 @@ function StudentAttireUploader({ user, tenantId = "default_facility", sessionDat
       const imageUrl = URL.createObjectURL(file);
       setPreviewUrl(imageUrl);
       setUploadStatus("");
-      
+
       // 💡 Mark calibration active in browser storage
       localStorage.setItem("intake_active_SA", "true");
 
@@ -314,8 +314,8 @@ function AcademyDashboard({ userStreak = 6, requiresSubscription = true, userRol
           <p style={{ fontSize: '13px', color: '#cbd5e1' }}>
             Unlock your full biomechanic radar, video highlight clips, and weekly coach PDF for <strong>₹249/month</strong>.
           </p>
-          <button 
-            onClick={() => alert("Redirecting to Academy Subscription Payment...")} 
+          <button
+            onClick={() => alert("Redirecting to Academy Subscription Payment...")}
             style={{ background: '#f59e0b', color: '#000', border: 'none', padding: '10px 20px', fontWeight: 'bold', borderRadius: '6px', cursor: 'pointer', marginTop: '10px' }}
           >
             Subscribe Now (₹249/mo)
@@ -364,16 +364,17 @@ function App() {
   const [isAcademySubscribed] = useState(true);
   const [isMatchReportPaid] = useState(false);
   const [reportTimeLeft] = useState('23:59:59');
+  const resultVideoRef = useRef(null);
 
   // ==========================================
   // 👥 GROUP DRILL STATE HOOKS & HANDLERS
   // ==========================================
-const [groupRoster, setGroupRoster] = useState([
+  const [groupRoster, setGroupRoster] = useState([
     { id: 'P1', name: '', photo: null },
     { id: 'P2', name: '', photo: null },
     { id: 'P3', name: '', photo: null }
   ]);
-  
+
   const [groupId, setGroupId] = useState('Group_Alpha');
   const [videoFile, setVideoFile] = useState(null);
 
@@ -473,7 +474,7 @@ const [groupRoster, setGroupRoster] = useState([
   const [selectedPlayerId, setSelectedPlayerId] = useState(null);
   const [registeredPlayers, setRegisteredPlayers] = useState([]);
   const [activePlayerData, setActivePlayerData] = useState(null);
-  
+
   // Selected player for Match Room Navigation
   const [selectedPlayerForRoom, setSelectedPlayerForRoom] = useState(null);
 
@@ -517,10 +518,10 @@ const [groupRoster, setGroupRoster] = useState([
   };
 
   const handleOpenPlayerRoom = (player) => {
-  setSelectedPlayerForRoom(player);
-  setSelectedPlayerId(player.id || player.player_id);
-  setActiveTab('playerRoom');
-};
+    setSelectedPlayerForRoom(player);
+    setSelectedPlayerId(player.id || player.player_id);
+    setActiveTab('playerRoom');
+  };
 
   const handlePlayerRegistered = (playerData) => {
     setRegisteredPlayers((prev) => [...prev, playerData]);
@@ -533,7 +534,6 @@ const [groupRoster, setGroupRoster] = useState([
     setActivePlayerData(player);
   };
 
-  
   const [selectedDrill, setSelectedDrill] = useState('outside_cut');
   const [drillAnalyticsData, setDrillAnalyticsData] = useState(null);
 
@@ -550,7 +550,7 @@ const [groupRoster, setGroupRoster] = useState([
     otherSchool: '',
     coachName: ''
   });
-  
+
   const [loginError, setLoginError] = useState('');
   const [posts, setPosts] = useState([]);
   const [newPostText, setNewPostText] = useState('');
@@ -571,9 +571,6 @@ const [groupRoster, setGroupRoster] = useState([
   const [newGroundLink, setNewGroundLink] = useState('');
   const [newGroundPhoto, setNewGroundPhoto] = useState('');
 
-  // -------------------------------------------------------------
-  // PASTE HERE (Line 337)
-  // -------------------------------------------------------------
   const handleAddGround = async (e) => {
     e.preventDefault();
     await addDoc(collection(db, "futsal_grounds"), {
@@ -632,16 +629,27 @@ const [groupRoster, setGroupRoster] = useState([
       if (parsedUser.role === 'admin') setVendorAuth(p => ({ ...p, isAdmin: true }));
     }
 
+    const onSnapError = (label) => (err) => {
+      console.warn(`[Firestore ${label} listener] fallback/warning:`, err?.code || err?.message || err);
+    };
+
     const unsubAds = onSnapshot(collection(db, "ads"), (s) => {
       const fetchedAds = s.docs.map(d => ({ id: d.id, ...d.data() }));
       if (fetchedAds.length > 0) setAds(fetchedAds);
-    });
+    }, onSnapError("ads"));
 
-    const unsubGrounds = onSnapshot(collection(db, "futsal_grounds"), (s) => setFutsalGrounds(s.docs.map(d => ({ id: d.id, ...d.data() }))));
-    const unsubShopItems = onSnapshot(collection(db, "shop_items"), (s) => setShopItems(s.docs.map(d => ({ id: d.id, ...d.data() }))));
+    const unsubGrounds = onSnapshot(collection(db, "futsal_grounds"), (s) => {
+      setFutsalGrounds(s.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, onSnapError("futsal_grounds"));
+
+    const unsubShopItems = onSnapshot(collection(db, "shop_items"), (s) => {
+      setShopItems(s.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, onSnapError("shop_items"));
 
     const qPosts = query(collection(db, "posts"), orderBy("createdAt", "desc"));
-    const unsubPosts = onSnapshot(qPosts, (s) => setPosts(s.docs.map(d => ({ id: d.id, ...d.data() }))));
+    const unsubPosts = onSnapshot(qPosts, (s) => {
+      setPosts(s.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, onSnapError("posts"));
 
     socket.on('ui_telemetry_broadcast', (data) => setDrillAnalyticsData(data));
 
@@ -756,7 +764,7 @@ const [groupRoster, setGroupRoster] = useState([
     if (socket) socket.emit('select_active_drill', { drill_id: newDrill });
   };
 
-const handleLaunchAnalysis = async () => {
+  const handleLaunchAnalysis = async () => {
     if (!selectedVideoFile) {
       alert("Please select a video file first!");
       return;
@@ -766,7 +774,7 @@ const handleLaunchAnalysis = async () => {
 
     // Dynamically grabs whichever name property the logged-in user state holds
     const activePlayerName = user?.name || user?.displayName || user?.username || localStorage.getItem("userName") || "Logged Athlete";
-    
+
     // 💡 Grab active player ID or fallback to profile ID
     const activePlayerId = user?.id || localStorage.getItem("activePlayerId") || "user_1793429157605";
     const selectedDrillObj = AVAILABLE_DRILLS.find((d) => d.id === selectedDrill);
@@ -778,7 +786,7 @@ const handleLaunchAnalysis = async () => {
       formData.append("drillType", selectedDrill);
       formData.append("drillName", activeDrillName);
       formData.append("playerName", activePlayerName);
-      
+
       // 👉 EXPLICIT PLAYER ID BINDING:
       formData.append("playerId", activePlayerId);
       formData.append("groupId", groupId || "default_facility");
@@ -839,6 +847,12 @@ const handleLaunchAnalysis = async () => {
 
       if (outcome?.status === "complete" && outcome.result) {
         const result = outcome.result;
+        const resolvedVideoUrl = result.annotated_video_url
+          ? (result.annotated_video_url.startsWith("http")
+            ? result.annotated_video_url
+            : `${UPLOAD_BASE_URL}${result.annotated_video_url}`)
+          : null;
+
         const finalData = {
           ...baseReport,
           status: "complete",
@@ -847,6 +861,8 @@ const handleLaunchAnalysis = async () => {
           display_metrics: result.display_metrics || [],
           rule_evaluations: result.rule_evaluations || [],
           coach_feedback: result.coach_feedback || [],
+          events: Array.isArray(result.events) ? result.events : [],
+          annotated_video_url: resolvedVideoUrl,
           reliability: result.reliability || "normal",
           identity_confirmed: result.identity_confirmed ?? null,
           tracking: result.tracking || null,
@@ -896,11 +912,11 @@ const handleLaunchAnalysis = async () => {
   const handleLogin = async (role = 'student') => {
     // 1. ADMIN LOGIN PATH: Immediate entry without requiring athlete form details
     if (role === 'admin') {
-      const adminUser = { 
+      const adminUser = {
         id: `admin_${Date.now()}`,
-        name: formData.name?.trim() || 'Admin User', 
+        name: formData.name?.trim() || 'Admin User',
         phone: formData.phone?.trim() || 'N/A',
-        school: formData.school || 'Central Admin', 
+        school: formData.school || 'Central Admin',
         coachName: formData.coachName || 'System Admin',
         role: 'admin',
         loginTimestamp: Date.now()
@@ -930,11 +946,11 @@ const handleLaunchAnalysis = async () => {
 
     const schoolToUse = isOtherSelected ? formData.otherSchool.trim() : formData.school;
 
-    const realUser = { 
+    const realUser = {
       id: `user_${Date.now()}`,
-      name: formData.name.trim(), 
+      name: formData.name.trim(),
       phone: formData.phone.trim(),
-      school: schoolToUse, 
+      school: schoolToUse,
       coachName: formData.coachName.trim(),
       role: 'student',
       loginTimestamp: Date.now()
@@ -960,21 +976,21 @@ const handleLaunchAnalysis = async () => {
             <p style={{ fontSize: '13px', margin: '5px 0 0 0', opacity: 0.9 }}>{ads[adIndex]?.text}</p>
           </div>
           <div style={styles.loginCard}>
-            <input 
-              placeholder="Full Name *" 
-              style={styles.input} 
-              value={formData.name} 
-              onChange={(e) => setFormData({ ...formData, name: e.target.value })} 
+            <input
+              placeholder="Full Name *"
+              style={styles.input}
+              value={formData.name}
+              onChange={(e) => setFormData({ ...formData, name: e.target.value })}
             />
-            <input 
-              placeholder="Mobile Number *" 
-              style={styles.input} 
-              value={formData.phone} 
-              onChange={(e) => setFormData({ ...formData, phone: e.target.value })} 
+            <input
+              placeholder="Mobile Number *"
+              style={styles.input}
+              value={formData.phone}
+              onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
             />
-            <select 
-              style={styles.input} 
-              value={formData.school} 
+            <select
+              style={styles.input}
+              value={formData.school}
               onChange={(e) => setFormData({ ...formData, school: e.target.value })}
             >
               <option value="">Select Campus Association *</option>
@@ -985,24 +1001,24 @@ const handleLaunchAnalysis = async () => {
 
             {isOtherSelected && (
               <div style={{ marginBottom: '8px' }}>
-                <input 
-                  placeholder="Specify Organization / Campus Name *" 
+                <input
+                  placeholder="Specify Organization / Campus Name *"
                   style={{
                     ...styles.input,
                     borderColor: !formData.otherSchool?.trim() ? '#ef4444' : '#cbd5e1',
                     backgroundColor: '#fef2f2'
-                  }} 
-                  value={formData.otherSchool || ''} 
-                  onChange={(e) => setFormData({ ...formData, otherSchool: e.target.value })} 
+                  }}
+                  value={formData.otherSchool || ''}
+                  onChange={(e) => setFormData({ ...formData, otherSchool: e.target.value })}
                 />
               </div>
             )}
 
-            <input 
-              placeholder="Assigned Coach Name * (e.g. Coach Tamal)" 
-              style={styles.input} 
-              value={formData.coachName} 
-              onChange={(e) => setFormData({ ...formData, coachName: e.target.value })} 
+            <input
+              placeholder="Assigned Coach Name * (e.g. Coach Tamal)"
+              style={styles.input}
+              value={formData.coachName}
+              onChange={(e) => setFormData({ ...formData, coachName: e.target.value })}
             />
 
             {loginError && (
@@ -1054,915 +1070,958 @@ const handleLaunchAnalysis = async () => {
 
       <main style={styles.mainContent}>
 
-  {/* ================================================================
-      LIVE DRILLS / SCORECARD TAB
-  ================================================================ */}
+        {/* ================================================================
+            LIVE DRILLS / SCORECARD TAB
+        ================================================================ */}
 
-  {activeTab === 'scorecard' && (
-    <div>
-      <AcademyDashboard
-        userStreak={userStreak}
-        requiresSubscription={isAcademySubscribed}
-      />
+        {activeTab === 'scorecard' && (
+          <div>
+            <AcademyDashboard
+              userStreak={userStreak}
+              requiresSubscription={isAcademySubscribed}
+            />
 
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))',
-          gap: '20px',
-          alignItems: 'start',
-          marginBottom: '20px'
-        }}
-      >
-        <div
-          style={{
-            backgroundColor: '#0f172a',
-            padding: '20px',
-            borderRadius: '12px',
-            border: '1px solid #1e293b',
-            color: '#fff'
-          }}
-        >
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: '10px',
-              flexWrap: 'wrap',
-              marginBottom: '16px'
-            }}
-          >
-            <h3
+            <div
               style={{
-                margin: 0,
-                color: '#38bdf8'
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))',
+                gap: '20px',
+                alignItems: 'start',
+                marginBottom: '20px'
               }}
             >
-              🎯 Drill Selector & AI Evaluation
+              <div
+                style={{
+                  backgroundColor: '#0f172a',
+                  padding: '20px',
+                  borderRadius: '12px',
+                  border: '1px solid #1e293b',
+                  color: '#fff'
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                    marginBottom: '16px'
+                  }}
+                >
+                  <h3
+                    style={{
+                      margin: 0,
+                      color: '#38bdf8'
+                    }}
+                  >
+                    🎯 Drill Selector & AI Evaluation
+                  </h3>
+
+                  <select
+                    value={selectedDrill}
+                    onChange={handleDrillChange}
+                    style={{
+                      backgroundColor: '#1e293b',
+                      color: '#34d399',
+                      border: '1px solid #334155',
+                      padding: '8px 14px',
+                      borderRadius: '8px'
+                    }}
+                  >
+                    {AVAILABLE_DRILLS.map((drill) => (
+                      <option
+                        key={drill.id}
+                        value={drill.id}
+                      >
+                        {drill.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {sessionData?.photoUrl ? (
+                  <div
+                    style={{
+                      backgroundColor: '#064e3b',
+                      border: '1px solid #10b981',
+                      padding: '8px 12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      color: '#34d399',
+                      marginBottom: '12px'
+                    }}
+                  >
+                    ✓ Intake photo locked in session memory. Ready to process drill video!
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      backgroundColor: '#451a03',
+                      border: '1px solid #f59e0b',
+                      padding: '8px 12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      color: '#fbbf24',
+                      marginBottom: '12px'
+                    }}
+                  >
+                    ⚠️ No intake photo selected. Visit "Attire Check-In" first for face/kit calibration.
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    padding: '15px',
+                    border: '1px dashed #3b82f6',
+                    borderRadius: '8px',
+                    margin: '15px 0',
+                    textAlign: 'center',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: '10px'
+                  }}
+                >
+                  <input
+                    type="file"
+                    accept="video/*"
+                    onChange={handleDrillVideoSelect}
+                  />
+
+                  {videoDurationWarning && (
+                    <div style={{ color: '#fbbf24', fontSize: '12px' }}>
+                      {videoDurationWarning}
+                    </div>
+                  )}
+
+                  {videoPreviewUrl && (
+                    <video
+                      src={videoPreviewUrl}
+                      controls
+                      style={{ width: '100%', maxHeight: '220px', borderRadius: '8px', backgroundColor: '#020617' }}
+                    />
+                  )}
+
+                  <button
+                    onClick={handleLaunchAnalysis}
+                    disabled={isAnalyzing}
+                    style={{
+                      background: '#2563eb',
+                      color: '#fff',
+                      border: 'none',
+                      padding: '10px 20px',
+                      borderRadius: '6px',
+                      fontWeight: 'bold',
+                      cursor: isAnalyzing ? 'not-allowed' : 'pointer',
+                      opacity: isAnalyzing ? 0.7 : 1
+                    }}
+                  >
+                    {isAnalyzing
+                      ? 'Processing Video...'
+                      : 'Upload & Analyze Drill Video'}
+                  </button>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  backgroundColor: '#0f172a',
+                  padding: '20px',
+                  borderRadius: '12px',
+                  border: '1px solid #1e293b',
+                  color: '#fff'
+                }}
+              >
+                <h3 style={{ margin: '0 0 12px 0', color: '#38bdf8' }}>
+                  📈 AI Drill Performance Analysis
+                </h3>
+                {(() => {
+                  const status = analysisReport?.status;
+                  const statusLabel = isAnalyzing
+                    ? 'Analyzing...'
+                    : status === 'complete' ? 'Completed'
+                    : status === 'no_data' ? 'No data'
+                    : status === 'failed' ? 'Failed'
+                    : 'Ready';
+                  const fallbackRules = (DRILL_RULES[selectedDrill]?.rules || DRILL_RULES.outside_cut.rules).map((r) => ({
+                    rule: r,
+                    status: status === 'complete' ? 'NOT EVALUATED' : 'PENDING',
+                    detail: ''
+                  }));
+                  const ruleItems = analysisReport?.rule_evaluations?.length ? analysisReport.rule_evaluations : fallbackRules;
+                  const ruleColor = (st) => (st === 'PASS' ? '#34d399' : st === 'FAIL' ? '#f87171' : '#94a3b8');
+                  const ruleMark = (st) => (st === 'PASS' ? '✓' : st === 'FAIL' ? '✗' : '•');
+                  const showMessage = analysisReport?.message && (status === 'failed' || status === 'no_data' || status === 'processing');
+                  return (
+                    <>
+                      <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#94a3b8' }}>
+                        Drill: <strong>{analysisReport?.drill_name || selectedDrill}</strong> · Status: <strong>{statusLabel}</strong>
+                      </p>
+
+                      {showMessage && (
+                        <div style={{
+                          margin: '0 0 12px 0', padding: '10px', borderRadius: '8px', fontSize: '12px',
+                          backgroundColor: status === 'failed' ? 'rgba(248, 113, 113, 0.12)' : 'rgba(148, 163, 184, 0.12)',
+                          color: status === 'failed' ? '#fca5a5' : '#cbd5e1'
+                        }}>
+                          {analysisReport.message}
+                        </div>
+                      )}
+
+                      {status === 'complete' && analysisReport.annotated_video_url && (
+                        <div style={{ marginBottom: '14px' }}>
+                          <div style={{ fontSize: '12px', color: '#94a3b8', marginBottom: '6px' }}>
+                            Annotated Tracking Playback
+                          </div>
+                          <video
+                            ref={resultVideoRef}
+                            src={analysisReport.annotated_video_url}
+                            controls
+                            style={{ width: '100%', maxHeight: '240px', borderRadius: '8px', backgroundColor: '#020617' }}
+                          />
+                        </div>
+                      )}
+
+                      {status === 'complete' && analysisReport.events?.length > 0 && (
+                        <div style={{ marginBottom: '14px' }}>
+                          <strong style={{ fontSize: '12px', color: '#cbd5e1' }}>Detected Timeline Events:</strong>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '6px' }}>
+                            {analysisReport.events.map((ev, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => {
+                                  if (resultVideoRef.current && typeof ev.sec === 'number') {
+                                    resultVideoRef.current.currentTime = ev.sec;
+                                    resultVideoRef.current.play?.();
+                                  }
+                                }}
+                                style={{
+                                  backgroundColor: '#1e293b',
+                                  color: '#38bdf8',
+                                  border: '1px solid #334155',
+                                  borderRadius: '6px',
+                                  padding: '4px 8px',
+                                  fontSize: '11px',
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                {ev.sec}s · {ev.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {status === 'complete' && (
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '10px', marginBottom: '14px' }}>
+                          <div style={{ backgroundColor: '#1e293b', padding: '10px', borderRadius: '8px' }}>
+                            <div style={{ fontSize: '11px', color: '#94a3b8' }}>Score</div>
+                            <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#34d399' }}>{analysisReport?.score ?? '--'}</div>
+                          </div>
+                          {(analysisReport.display_metrics || []).map((metric, idx) => (
+                            <div key={idx} style={{ backgroundColor: '#1e293b', padding: '10px', borderRadius: '8px' }}>
+                              <div style={{ fontSize: '11px', color: '#94a3b8' }}>{metric.label}</div>
+                              <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#38bdf8' }}>{metric.value}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {status === 'complete' && analysisReport.identity_confirmed === false && (
+                        <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: '#fbbf24' }}>
+                          We could not confirm which player in the video is you, so this shows the top tracked athlete and was not added to the leaderboard. Check that your intake photo is registered.
+                        </p>
+                      )}
+
+                      {status === 'complete' && analysisReport.reliability === 'low' && (
+                        <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: '#fbbf24' }}>
+                          The ball was hard to see in this video, so treat these results as a rough guide.
+                        </p>
+                      )}
+
+                      <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
+                        <strong>Rule-Based Drill Evaluation:</strong>
+                        <ul style={{ margin: '8px 0 0 18px', padding: 0, listStyle: 'none' }}>
+                          {ruleItems.map((item, idx) => (
+                            <li key={idx} style={{ marginBottom: '4px' }}>
+                              {typeof item === 'string' ? item : (
+                                <>
+                                  <span style={{ color: ruleColor(item.status), fontWeight: 'bold' }}>{ruleMark(item.status)} {item.status}</span>
+                                  {' '}{item.rule}
+                                  {item.detail ? <span style={{ color: '#94a3b8' }}> · {item.detail}</span> : null}
+                                </>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      {status === 'complete' && analysisReport.coach_feedback?.length > 0 && (
+                        <div style={{ fontSize: '12px', color: '#cbd5e1', marginTop: '12px' }}>
+                          <strong>Coach feedback:</strong>
+                          <ul style={{ margin: '8px 0 0 18px', padding: 0 }}>
+                            {analysisReport.coach_feedback.map((line, idx) => (
+                              <li key={idx} style={{ marginBottom: '4px' }}>{line}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+
+            <PlayerProfileScorecard
+              playerId={user.id}
+              studentData={user}
+              user={user}
+            />
+          </div>
+        )}
+
+
+        {/* ================================================================
+            ATTIRE CHECK-IN TAB
+        ================================================================ */}
+
+        {activeTab === 'attire' && (
+          <div>
+            <StudentAttireUploader
+              user={user}
+              sessionData={sessionData}
+              onPhotoUpload={handlePhotoUpload}
+            />
+
+            <DailyPlayerCheckIn
+              currentUser={{
+                id: user.id || 'PLR-101',
+                name: user.name
+              }}
+            />
+          </div>
+        )}
+
+
+        {/* ================================================================
+            🏆 LEADERBOARD TAB
+        ================================================================ */}
+
+        {activeTab === 'leaderboard' && (
+          <div
+            style={{
+              width: '100%',
+              minHeight: '600px'
+            }}
+          >
+            <GlobalCampusLeaderboard
+              onSelectPlayer={handleOpenPlayerRoom}
+            />
+          </div>
+        )}
+
+
+        {/* ================================================================
+            DAILY REPORTS TAB
+        ================================================================ */}
+
+        {activeTab === 'daily' && (
+          <DailyReport />
+        )}
+
+
+        {/* ================================================================
+            SPORTS CV TAB
+        ================================================================ */}
+
+        {activeTab === 'cv' && (
+          <PlayerSportsCV user={user} />
+        )}
+
+        {/* ================================================================
+            COACH PORTFOLIO TAB
+        ================================================================ */}
+
+        {activeTab === 'coach' && (
+          <CoachPortfolioCV
+            user={user}
+            loggedInUser={user}
+            coachProfile={user}
+          />
+        )}
+
+        {/* ================================================================
+            FUTSAL BOOKING TAB
+        ================================================================ */}
+
+        {activeTab === 'futsal' && (
+          <div>
+            <FutsalMatchViewer isUnlocked={isMatchReportPaid} />
+
+            <div style={{ marginTop: '20px' }}>
+              <h3>Available Grounds</h3>
+
+              <div style={styles.catalogGrid}>
+                {futsalGrounds.map((ground) => (
+                  <div
+                    key={ground.id}
+                    style={styles.productCard}
+                  >
+                    <img
+                      src={ground.photoUrl}
+                      alt={ground.venueName}
+                      style={{
+                        width: '100%',
+                        height: '140px',
+                        objectFit: 'cover'
+                      }}
+                    />
+
+                    <div style={styles.cardBody}>
+                      <h4 style={{ margin: 0 }}>
+                        {ground.venueName}
+                      </h4>
+
+                      <p
+                        style={{
+                          fontSize: '12px',
+                          color: '#64748b',
+                          margin: 0
+                        }}
+                      >
+                        Slot: {ground.availableSlots}
+                      </p>
+
+                      <strong
+                        style={{
+                          color: '#059669',
+                          fontSize: '14px'
+                        }}
+                      >
+                        ₹{ground.price} / hr
+                      </strong>
+
+                      <a
+                        href={ground.externalBookingUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{
+                          display: 'block',
+                          textAlign: 'center',
+                          backgroundColor: '#0284c7',
+                          color: '#fff',
+                          textDecoration: 'none',
+                          padding: '8px',
+                          borderRadius: '4px',
+                          fontSize: '12px',
+                          fontWeight: 'bold'
+                        }}
+                      >
+                        Book Slot
+                      </a>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+
+        {/* ================================================================
+            COMMUNITY FEED TAB
+        ================================================================ */}
+
+        {activeTab === 'feed' && (
+          <div>
+            <form
+              onSubmit={handleCreatePost}
+              style={styles.postBox}
+            >
+              <textarea
+                style={styles.postArea}
+                placeholder="Share your drill progress or match updates..."
+                value={newPostText}
+                onChange={(e) => setNewPostText(e.target.value)}
+              />
+
+              <button
+                style={styles.btnPrimary}
+                type="submit"
+              >
+                Post Update
+              </button>
+            </form>
+
+            <div>
+              {posts.map((post) => (
+                <div
+                  key={post.id}
+                  style={styles.cardItem}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      marginBottom: '8px'
+                    }}
+                  >
+                    <strong>
+                      {post.author} ({post.school || 'Campus'})
+                    </strong>
+                  </div>
+
+                  <p
+                    style={{
+                      margin: '0 0 10px 0',
+                      fontSize: '14px',
+                      color: '#334155'
+                    }}
+                  >
+                    {post.text}
+                  </p>
+
+                  <button
+                    style={styles.linkBtn}
+                    onClick={() =>
+                      handleLikePost(post.id, post.likes)
+                    }
+                  >
+                    ❤️ {post.likes?.length || 0} Likes
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+
+        {/* ================================================================
+            STORE TAB
+        ================================================================ */}
+
+        {activeTab === 'shop' && (
+          <div>
+            {shopItems.length === 0 ? (
+              <div style={styles.catalogGrid}>
+
+                {/* Store Item 1 Placeholder */}
+                <div style={styles.productCard}>
+                  <img
+                    src="https://images.unsplash.com/photo-1511886929837-354d827aae26?auto=format&fit=crop&w=500&q=80"
+                    alt="Store Item 1"
+                    style={{
+                      width: '100%',
+                      height: '140px',
+                      objectFit: 'cover'
+                    }}
+                  />
+
+                  <div style={styles.cardBody}>
+                    <h4 style={{ margin: 0 }}>
+                      Store Item 1
+                    </h4>
+
+                    <p
+                      style={{
+                        fontSize: '12px',
+                        color: '#64748b',
+                        margin: 0
+                      }}
+                    >
+                      Pro Match Football (Placeholder)
+                    </p>
+
+                    <strong
+                      style={{
+                        color: '#4f46e5',
+                        fontSize: '14px'
+                      }}
+                    >
+                      ₹1,499
+                    </strong>
+
+                    <button
+                      style={{
+                        width: '100%',
+                        border: 'none',
+                        backgroundColor: '#4f46e5',
+                        color: '#fff',
+                        padding: '8px',
+                        borderRadius: '4px',
+                        fontSize: '12px',
+                        fontWeight: 'bold',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Buy Gear
+                    </button>
+                  </div>
+                </div>
+
+
+                {/* Store Item 2 Placeholder */}
+                <div style={styles.productCard}>
+                  <img
+                    src="https://images.unsplash.com/photo-1574629810360-7efbbe195018?auto=format&fit=crop&w=500&q=80"
+                    alt="Store Item 2"
+                    style={{
+                      width: '100%',
+                      height: '140px',
+                      objectFit: 'cover'
+                    }}
+                  />
+
+                  <div style={styles.cardBody}>
+                    <h4 style={{ margin: 0 }}>
+                      Store Item 2
+                    </h4>
+
+                    <p
+                      style={{
+                        fontSize: '12px',
+                        color: '#64748b',
+                        margin: 0
+                      }}
+                    >
+                      Agility Marker Cones Set (Placeholder)
+                    </p>
+
+                    <strong
+                      style={{
+                        color: '#4f46e5',
+                        fontSize: '14px'
+                      }}
+                    >
+                      ₹499
+                    </strong>
+
+                    <button
+                      style={{
+                        width: '100%',
+                        border: 'none',
+                        backgroundColor: '#4f46e5',
+                        color: '#fff',
+                        padding: '8px',
+                        borderRadius: '4px',
+                        fontSize: '12px',
+                        fontWeight: 'bold',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Buy Gear
+                    </button>
+                  </div>
+                </div>
+
+              </div>
+            ) : (
+              <div style={styles.catalogGrid}>
+                {shopItems.map((item) => (
+                  <div
+                    key={item.id}
+                    style={styles.productCard}
+                  >
+                    <img
+                      src={
+                        item.photoUrl ||
+                        'https://images.unsplash.com/photo-1511886929837-354d827aae26?auto=format&fit=crop&w=500&q=80'
+                      }
+                      alt={item.itemName}
+                      style={{
+                        width: '100%',
+                        height: '140px',
+                        objectFit: 'cover'
+                      }}
+                    />
+
+                    <div style={styles.cardBody}>
+                      <h4 style={{ margin: 0 }}>
+                        {item.itemName}
+                      </h4>
+
+                      <p
+                        style={{
+                          fontSize: '12px',
+                          color: '#64748b',
+                          margin: 0
+                        }}
+                      >
+                        {item.itemDescription}
+                      </p>
+
+                      <strong
+                        style={{
+                          color: '#4f46e5',
+                          fontSize: '14px'
+                        }}
+                      >
+                        ₹{item.itemPrice}
+                      </strong>
+
+                      <a
+                        href={item.purchaseUrl || '#'}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{
+                          display: 'block',
+                          textAlign: 'center',
+                          backgroundColor: '#4f46e5',
+                          color: '#fff',
+                          textDecoration: 'none',
+                          padding: '8px',
+                          borderRadius: '4px',
+                          fontSize: '12px',
+                          fontWeight: 'bold'
+                        }}
+                      >
+                        Buy Gear
+                      </a>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+
+        {/* ================================================================
+            ADMIN MANAGEMENT TAB
+        ================================================================ */}
+
+        {activeTab === 'admin' && user.role === 'admin' && (
+          <div
+            style={{
+              backgroundColor: '#fff',
+              padding: '20px',
+              borderRadius: '8px',
+              border: '1px solid #e2e8f0'
+            }}
+          >
+            <h3>
+              ⚙️ Platform Administration & Control
             </h3>
 
-            <select
-              value={selectedDrill}
-              onChange={handleDrillChange}
+            <div
               style={{
-                backgroundColor: '#1e293b',
-                color: '#34d399',
-                border: '1px solid #334155',
-                padding: '8px 14px',
+                marginBottom: '24px',
+                padding: '16px',
+                border: '1px solid #e2e8f0',
                 borderRadius: '8px'
               }}
             >
-              {AVAILABLE_DRILLS.map((drill) => (
-                <option
-                  key={drill.id}
-                  value={drill.id}
+              <h4>
+                📢 Post Platform Announcement / Ad Banner
+              </h4>
+
+              <form
+                onSubmit={handleCreateAd}
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px'
+                }}
+              >
+                <input
+                  style={styles.input}
+                  placeholder="Ad Banner Headline"
+                  value={newAdText}
+                  onChange={(e) => setNewAdText(e.target.value)}
+                />
+
+                <input
+                  style={styles.input}
+                  placeholder="Target Link URL (optional)"
+                  value={newAdUrl}
+                  onChange={(e) => setNewAdUrl(e.target.value)}
+                />
+
+                <input
+                  style={styles.input}
+                  placeholder="Background Hex Color (e.g. #4f46e5)"
+                  value={newBannerBg}
+                  onChange={(e) => setNewBannerBg(e.target.value)}
+                />
+
+                <button
+                  style={styles.btnPrimary}
+                  type="submit"
                 >
-                  {drill.name}
-                </option>
-              ))}
-            </select>
-          </div>
+                  Publish Ad Banner
+                </button>
+              </form>
+            </div>
 
-          {sessionData?.photoUrl ? (
+
             <div
               style={{
-                backgroundColor: '#064e3b',
-                border: '1px solid #10b981',
-                padding: '8px 12px',
-                borderRadius: '6px',
-                fontSize: '12px',
-                color: '#34d399',
-                marginBottom: '12px'
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr',
+                gap: '20px'
               }}
             >
-              ✓ Intake photo locked in session memory. Ready to process drill video!
-            </div>
-          ) : (
-            <div
-              style={{
-                backgroundColor: '#451a03',
-                border: '1px solid #f59e0b',
-                padding: '8px 12px',
-                borderRadius: '6px',
-                fontSize: '12px',
-                color: '#fbbf24',
-                marginBottom: '12px'
-              }}
-            >
-              ⚠️ No intake photo selected. Visit "Attire Check-In" first for face/kit calibration.
-            </div>
-          )}
 
-          <div
-            style={{
-              padding: '15px',
-              border: '1px dashed #3b82f6',
-              borderRadius: '8px',
-              margin: '15px 0',
-              textAlign: 'center',
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              gap: '10px'
-            }}
-          >
-            <input
-              type="file"
-              accept="video/*"
-              onChange={handleDrillVideoSelect}
-            />
+              <div
+                style={{
+                  padding: '16px',
+                  border: '1px solid #e2e8f0',
+                  borderRadius: '8px'
+                }}
+              >
+                <h4>
+                  🏟️ Add Futsal Arena
+                </h4>
 
-            {videoDurationWarning && (
-              <div style={{ color: '#fbbf24', fontSize: '12px' }}>
-                {videoDurationWarning}
+                <form
+                  onSubmit={handleAddFutsalGround}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '8px'
+                  }}
+                >
+                  <input
+                    style={styles.input}
+                    placeholder="Venue Name"
+                    value={newGroundName}
+                    onChange={(e) => setNewGroundName(e.target.value)}
+                  />
+
+                  <input
+                    style={styles.input}
+                    placeholder="Available Hours"
+                    value={newGroundTime}
+                    onChange={(e) => setNewGroundTime(e.target.value)}
+                  />
+
+                  <input
+                    style={styles.input}
+                    placeholder="Price per Hour (₹)"
+                    value={newGroundPrice}
+                    onChange={(e) => setNewGroundPrice(e.target.value)}
+                  />
+
+                  <input
+                    style={styles.input}
+                    placeholder="Booking Link"
+                    value={newGroundLink}
+                    onChange={(e) => setNewGroundLink(e.target.value)}
+                  />
+
+                  <button
+                    style={styles.btnPrimary}
+                    type="submit"
+                  >
+                    Add Venue
+                  </button>
+                </form>
               </div>
-            )}
 
-            {videoPreviewUrl && (
-              <video
-                src={videoPreviewUrl}
-                controls
-                style={{ width: '100%', maxHeight: '220px', borderRadius: '8px', backgroundColor: '#020617' }}
-              />
-            )}
 
+              <div
+                style={{
+                  padding: '16px',
+                  border: '1px solid #e2e8f0',
+                  borderRadius: '8px'
+                }}
+              >
+                <h4>
+                  🛍️ Add Vega Store Product
+                </h4>
+
+                <form
+                  onSubmit={handleAddShopItem}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '8px'
+                  }}
+                >
+                  <input
+                    style={styles.input}
+                    placeholder="Item Name"
+                    value={newItemName}
+                    onChange={(e) => setNewItemName(e.target.value)}
+                  />
+
+                  <input
+                    style={styles.input}
+                    placeholder="Price (₹)"
+                    value={newItemPrice}
+                    onChange={(e) => setNewItemPrice(e.target.value)}
+                  />
+
+                  <input
+                    style={styles.input}
+                    placeholder="Description"
+                    value={newItemDesc}
+                    onChange={(e) => setNewItemDesc(e.target.value)}
+                  />
+
+                  <input
+                    style={styles.input}
+                    placeholder="Store / Payment Link"
+                    value={newItemLink}
+                    onChange={(e) => setNewItemLink(e.target.value)}
+                  />
+
+                  <button
+                    style={styles.btnPrimary}
+                    type="submit"
+                  >
+                    Add Product
+                  </button>
+                </form>
+              </div>
+
+            </div>
+          </div>
+        )}
+
+
+        {/* ================================================================
+            SELECTED PLAYER MATCH ROOM TAB
+        ================================================================ */}
+
+        {activeTab === 'playerRoom' && selectedPlayerForRoom && (
+          <div>
             <button
-              onClick={handleLaunchAnalysis}
-              disabled={isAnalyzing}
+              onClick={() => setActiveTab('leaderboard')}
               style={{
-                background: '#2563eb',
+                marginBottom: '1rem',
+                padding: '0.5rem 1rem',
+                cursor: 'pointer',
+                backgroundColor: '#1e293b',
                 color: '#fff',
-                border: 'none',
-                padding: '10px 20px',
+                border: '1px solid #334155',
                 borderRadius: '6px',
-                fontWeight: 'bold',
-                cursor: isAnalyzing ? 'not-allowed' : 'pointer',
-                opacity: isAnalyzing ? 0.7 : 1
+                fontWeight: 'bold'
               }}
             >
-              {isAnalyzing
-                ? 'Processing Video...'
-                : 'Upload & Analyze Drill Video'}
+              ← Back to Leaderboard
             </button>
-          </div>
-        </div>
 
-        <div
-          style={{
-            backgroundColor: '#0f172a',
-            padding: '20px',
-            borderRadius: '12px',
-            border: '1px solid #1e293b',
-            color: '#fff'
-          }}
-        >
-          <h3 style={{ margin: '0 0 12px 0', color: '#38bdf8' }}>
-            📈 AI Drill Performance Analysis
-          </h3>
-          {(() => {
-            const status = analysisReport?.status;
-            const statusLabel = isAnalyzing
-              ? 'Analyzing...'
-              : status === 'complete' ? 'Completed'
-              : status === 'no_data' ? 'No data'
-              : status === 'failed' ? 'Failed'
-              : 'Ready';
-            const fallbackRules = (DRILL_RULES[selectedDrill]?.rules || DRILL_RULES.outside_cut.rules).map((r) => ({
-              rule: r,
-              status: status === 'complete' ? 'NOT EVALUATED' : 'PENDING',
-              detail: ''
-            }));
-            const ruleItems = analysisReport?.rule_evaluations?.length ? analysisReport.rule_evaluations : fallbackRules;
-            const ruleColor = (st) => (st === 'PASS' ? '#34d399' : st === 'FAIL' ? '#f87171' : '#94a3b8');
-            const ruleMark = (st) => (st === 'PASS' ? '✓' : st === 'FAIL' ? '✗' : '•');
-            const showMessage = analysisReport?.message && (status === 'failed' || status === 'no_data' || status === 'processing');
-            return (
-              <>
-                <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#94a3b8' }}>
-                  Drill: <strong>{analysisReport?.drill_name || selectedDrill}</strong> · Status: <strong>{statusLabel}</strong>
-                </p>
-
-                {showMessage && (
-                  <div style={{
-                    margin: '0 0 12px 0', padding: '10px', borderRadius: '8px', fontSize: '12px',
-                    backgroundColor: status === 'failed' ? 'rgba(248, 113, 113, 0.12)' : 'rgba(148, 163, 184, 0.12)',
-                    color: status === 'failed' ? '#fca5a5' : '#cbd5e1'
-                  }}>
-                    {analysisReport.message}
-                  </div>
-                )}
-
-                {status === 'complete' && (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '10px', marginBottom: '14px' }}>
-                    <div style={{ backgroundColor: '#1e293b', padding: '10px', borderRadius: '8px' }}>
-                      <div style={{ fontSize: '11px', color: '#94a3b8' }}>Score</div>
-                      <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#34d399' }}>{analysisReport?.score ?? '--'}</div>
-                    </div>
-                    {(analysisReport.display_metrics || []).map((metric, idx) => (
-                      <div key={idx} style={{ backgroundColor: '#1e293b', padding: '10px', borderRadius: '8px' }}>
-                        <div style={{ fontSize: '11px', color: '#94a3b8' }}>{metric.label}</div>
-                        <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#38bdf8' }}>{metric.value}</div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {status === 'complete' && analysisReport.identity_confirmed === false && (
-                  <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: '#fbbf24' }}>
-                    We could not confirm which player in the video is you, so this shows the top tracked athlete and was not added to the leaderboard. Check that your intake photo is registered.
-                  </p>
-                )}
-
-                {status === 'complete' && analysisReport.reliability === 'low' && (
-                  <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: '#fbbf24' }}>
-                    The ball was hard to see in this video, so treat these results as a rough guide.
-                  </p>
-                )}
-
-                <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
-                  <strong>Rule-Based Drill Evaluation:</strong>
-                  <ul style={{ margin: '8px 0 0 18px', padding: 0, listStyle: 'none' }}>
-                    {ruleItems.map((item, idx) => (
-                      <li key={idx} style={{ marginBottom: '4px' }}>
-                        {typeof item === 'string' ? item : (
-                          <>
-                            <span style={{ color: ruleColor(item.status), fontWeight: 'bold' }}>{ruleMark(item.status)} {item.status}</span>
-                            {' '}{item.rule}
-                            {item.detail ? <span style={{ color: '#94a3b8' }}> · {item.detail}</span> : null}
-                          </>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                {status === 'complete' && analysisReport.coach_feedback?.length > 0 && (
-                  <div style={{ fontSize: '12px', color: '#cbd5e1', marginTop: '12px' }}>
-                    <strong>Coach feedback:</strong>
-                    <ul style={{ margin: '8px 0 0 18px', padding: 0 }}>
-                      {analysisReport.coach_feedback.map((line, idx) => (
-                        <li key={idx} style={{ marginBottom: '4px' }}>{line}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </>
-            );
-          })()}
-        </div>
-      </div>
-
-      <PlayerProfileScorecard
-        playerId={user.id}
-        studentData={user}
-        user={user}
-      />
-    </div>
-  )}
-
-
-  {/* ================================================================
-      ATTIRE CHECK-IN TAB
-  ================================================================ */}
-
-  {activeTab === 'attire' && (
-    <div>
-      <StudentAttireUploader
-        user={user}
-        sessionData={sessionData}
-        onPhotoUpload={handlePhotoUpload}
-      />
-
-      <DailyPlayerCheckIn
-        currentUser={{
-          id: user.id || 'PLR-101',
-          name: user.name
-        }}
-      />
-    </div>
-  )}
-
-
-  {/* ================================================================
-      🏆 LEADERBOARD TAB
-  ================================================================ */}
-
-  {activeTab === 'leaderboard' && (
-    <div
-      style={{
-        width: '100%',
-        minHeight: '600px'
-      }}
-    >
-      <GlobalCampusLeaderboard
-        onSelectPlayer={handleOpenPlayerRoom}
-      />
-    </div>
-  )}
-
-
-  {/* ================================================================
-      DAILY REPORTS TAB
-  ================================================================ */}
-
-  {activeTab === 'daily' && (
-    <DailyReport />
-  )}
-
-
-  {/* ================================================================
-      SPORTS CV TAB
-  ================================================================ */}
-
-  {activeTab === 'cv' && (
-    <PlayerSportsCV user={user} />
-  )}
-
-  {/* ================================================================
-      COACH PORTFOLIO TAB
-  ================================================================ */}
-
-  {activeTab === 'coach' && (
-  <CoachPortfolioCV 
-    user={user} 
-    loggedInUser={user} 
-    coachProfile={user} 
-  />
-)}
-
-  {/* ================================================================
-      FUTSAL BOOKING TAB
-  ================================================================ */}
-
-  {activeTab === 'futsal' && (
-    <div>
-      <FutsalMatchViewer isUnlocked={isMatchReportPaid} />
-
-      <div style={{ marginTop: '20px' }}>
-        <h3>Available Grounds</h3>
-
-        <div style={styles.catalogGrid}>
-          {futsalGrounds.map((ground) => (
-            <div
-              key={ground.id}
-              style={styles.productCard}
-            >
-              <img
-                src={ground.photoUrl}
-                alt={ground.venueName}
-                style={{
-                  width: '100%',
-                  height: '140px',
-                  objectFit: 'cover'
-                }}
-              />
-
-              <div style={styles.cardBody}>
-                <h4 style={{ margin: 0 }}>
-                  {ground.venueName}
-                </h4>
-
-                <p
-                  style={{
-                    fontSize: '12px',
-                    color: '#64748b',
-                    margin: 0
-                  }}
-                >
-                  Slot: {ground.availableSlots}
-                </p>
-
-                <strong
-                  style={{
-                    color: '#059669',
-                    fontSize: '14px'
-                  }}
-                >
-                  ₹{ground.price} / hr
-                </strong>
-
-                <a
-                  href={ground.externalBookingUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{
-                    display: 'block',
-                    textAlign: 'center',
-                    backgroundColor: '#0284c7',
-                    color: '#fff',
-                    textDecoration: 'none',
-                    padding: '8px',
-                    borderRadius: '4px',
-                    fontSize: '12px',
-                    fontWeight: 'bold'
-                  }}
-                >
-                  Book Slot
-                </a>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  )}
-
-
-  {/* ================================================================
-      COMMUNITY FEED TAB
-  ================================================================ */}
-
-  {activeTab === 'feed' && (
-    <div>
-      <form
-        onSubmit={handleCreatePost}
-        style={styles.postBox}
-      >
-        <textarea
-          style={styles.postArea}
-          placeholder="Share your drill progress or match updates..."
-          value={newPostText}
-          onChange={(e) => setNewPostText(e.target.value)}
-        />
-
-        <button
-          style={styles.btnPrimary}
-          type="submit"
-        >
-          Post Update
-        </button>
-      </form>
-
-      <div>
-        {posts.map((post) => (
-          <div
-            key={post.id}
-            style={styles.cardItem}
-          >
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                marginBottom: '8px'
-              }}
-            >
-              <strong>
-                {post.author} ({post.school || 'Campus'})
-              </strong>
-            </div>
-
-            <p
-              style={{
-                margin: '0 0 10px 0',
-                fontSize: '14px',
-                color: '#334155'
-              }}
-            >
-              {post.text}
-            </p>
-
-            <button
-              style={styles.linkBtn}
-              onClick={() =>
-                handleLikePost(post.id, post.likes)
-              }
-            >
-              ❤️ {post.likes?.length || 0} Likes
-            </button>
-          </div>
-        ))}
-      </div>
-    </div>
-  )} 
-
-
-  {/* ================================================================
-      STORE TAB
-  ================================================================ */}
-
-  {activeTab === 'shop' && (
-    <div>
-      {shopItems.length === 0 ? (
-        <div style={styles.catalogGrid}>
-
-          {/* Store Item 1 Placeholder */}
-          <div style={styles.productCard}>
-            <img
-              src="https://images.unsplash.com/photo-1511886929837-354d827aae26?auto=format&fit=crop&w=500&q=80"
-              alt="Store Item 1"
-              style={{
-                width: '100%',
-                height: '140px',
-                objectFit: 'cover'
+            <DailyPlayerCheckIn
+              currentUser={{
+                id:
+                  selectedPlayerForRoom.player_id ||
+                  selectedPlayerForRoom.id ||
+                  selectedPlayerForRoom.player_name ||
+                  selectedPlayerForRoom.name,
+                name:
+                  selectedPlayerForRoom.player_name ||
+                  selectedPlayerForRoom.name
               }}
             />
-
-            <div style={styles.cardBody}>
-              <h4 style={{ margin: 0 }}>
-                Store Item 1
-              </h4>
-
-              <p
-                style={{
-                  fontSize: '12px',
-                  color: '#64748b',
-                  margin: 0
-                }}
-              >
-                Pro Match Football (Placeholder)
-              </p>
-
-              <strong
-                style={{
-                  color: '#4f46e5',
-                  fontSize: '14px'
-                }}
-              >
-                ₹1,499
-              </strong>
-
-              <button
-                style={{
-                  width: '100%',
-                  border: 'none',
-                  backgroundColor: '#4f46e5',
-                  color: '#fff',
-                  padding: '8px',
-                  borderRadius: '4px',
-                  fontSize: '12px',
-                  fontWeight: 'bold',
-                  cursor: 'pointer'
-                }}
-              >
-                Buy Gear
-              </button>
-            </div>
           </div>
+        )}
 
-
-          {/* Store Item 2 Placeholder */}
-          <div style={styles.productCard}>
-            <img
-              src="https://images.unsplash.com/photo-1574629810360-7efbbe195018?auto=format&fit=crop&w=500&q=80"
-              alt="Store Item 2"
-              style={{
-                width: '100%',
-                height: '140px',
-                objectFit: 'cover'
-              }}
-            />
-
-            <div style={styles.cardBody}>
-              <h4 style={{ margin: 0 }}>
-                Store Item 2
-              </h4>
-
-              <p
-                style={{
-                  fontSize: '12px',
-                  color: '#64748b',
-                  margin: 0
-                }}
-              >
-                Agility Marker Cones Set (Placeholder)
-              </p>
-
-              <strong
-                style={{
-                  color: '#4f46e5',
-                  fontSize: '14px'
-                }}
-              >
-                ₹499
-              </strong>
-
-              <button
-                style={{
-                  width: '100%',
-                  border: 'none',
-                  backgroundColor: '#4f46e5',
-                  color: '#fff',
-                  padding: '8px',
-                  borderRadius: '4px',
-                  fontSize: '12px',
-                  fontWeight: 'bold',
-                  cursor: 'pointer'
-                }}
-              >
-                Buy Gear
-              </button>
-            </div>
-          </div>
-
-        </div>
-      ) : (
-        <div style={styles.catalogGrid}>
-          {shopItems.map((item) => (
-            <div
-              key={item.id}
-              style={styles.productCard}
-            >
-              <img
-                src={
-                  item.photoUrl ||
-                  'https://images.unsplash.com/photo-1511886929837-354d827aae26?auto=format&fit=crop&w=500&q=80'
-                }
-                alt={item.itemName}
-                style={{
-                  width: '100%',
-                  height: '140px',
-                  objectFit: 'cover'
-                }}
-              />
-
-              <div style={styles.cardBody}>
-                <h4 style={{ margin: 0 }}>
-                  {item.itemName}
-                </h4>
-
-                <p
-                  style={{
-                    fontSize: '12px',
-                    color: '#64748b',
-                    margin: 0
-                  }}
-                >
-                  {item.itemDescription}
-                </p>
-
-                <strong
-                  style={{
-                    color: '#4f46e5',
-                    fontSize: '14px'
-                  }}
-                >
-                  ₹{item.itemPrice}
-                </strong>
-
-                <a
-                  href={item.purchaseUrl || '#'}
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{
-                    display: 'block',
-                    textAlign: 'center',
-                    backgroundColor: '#4f46e5',
-                    color: '#fff',
-                    textDecoration: 'none',
-                    padding: '8px',
-                    borderRadius: '4px',
-                    fontSize: '12px',
-                    fontWeight: 'bold'
-                  }}
-                >
-                  Buy Gear
-                </a>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
+      </main>
     </div>
-  )}
-
-
-  {/* ================================================================
-      ADMIN MANAGEMENT TAB
-  ================================================================ */}
-
-  {activeTab === 'admin' && user.role === 'admin' && (
-    <div
-      style={{
-        backgroundColor: '#fff',
-        padding: '20px',
-        borderRadius: '8px',
-        border: '1px solid #e2e8f0'
-      }}
-    >
-      <h3>
-        ⚙️ Platform Administration & Control
-      </h3>
-
-      <div
-        style={{
-          marginBottom: '24px',
-          padding: '16px',
-          border: '1px solid #e2e8f0',
-          borderRadius: '8px'
-        }}
-      >
-        <h4>
-          📢 Post Platform Announcement / Ad Banner
-        </h4>
-
-        <form
-          onSubmit={handleCreateAd}
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '8px'
-          }}
-        >
-          <input
-            style={styles.input}
-            placeholder="Ad Banner Headline"
-            value={newAdText}
-            onChange={(e) => setNewAdText(e.target.value)}
-          />
-
-          <input
-            style={styles.input}
-            placeholder="Target Link URL (optional)"
-            value={newAdUrl}
-            onChange={(e) => setNewAdUrl(e.target.value)}
-          />
-
-          <input
-            style={styles.input}
-            placeholder="Background Hex Color (e.g. #4f46e5)"
-            value={newBannerBg}
-            onChange={(e) => setNewBannerBg(e.target.value)}
-          />
-
-          <button
-            style={styles.btnPrimary}
-            type="submit"
-          >
-            Publish Ad Banner
-          </button>
-        </form>
-      </div>
-
-
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '1fr 1fr',
-          gap: '20px'
-        }}
-      >
-
-        <div
-          style={{
-            padding: '16px',
-            border: '1px solid #e2e8f0',
-            borderRadius: '8px'
-          }}
-        >
-          <h4>
-            🏟️ Add Futsal Arena
-          </h4>
-
-          <form
-            onSubmit={handleAddFutsalGround}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '8px'
-            }}
-          >
-            <input
-              style={styles.input}
-              placeholder="Venue Name"
-              value={newGroundName}
-              onChange={(e) => setNewGroundName(e.target.value)}
-            />
-
-            <input
-              style={styles.input}
-              placeholder="Available Hours"
-              value={newGroundTime}
-              onChange={(e) => setNewGroundTime(e.target.value)}
-            />
-
-            <input
-              style={styles.input}
-              placeholder="Price per Hour (₹)"
-              value={newGroundPrice}
-              onChange={(e) => setNewGroundPrice(e.target.value)}
-            />
-
-            <input
-              style={styles.input}
-              placeholder="Booking Link"
-              value={newGroundLink}
-              onChange={(e) => setNewGroundLink(e.target.value)}
-            />
-
-            <button
-              style={styles.btnPrimary}
-              type="submit"
-            >
-              Add Venue
-            </button>
-          </form>
-        </div>
-
-
-        <div
-          style={{
-            padding: '16px',
-            border: '1px solid #e2e8f0',
-            borderRadius: '8px'
-          }}
-        >
-          <h4>
-            🛍️ Add Vega Store Product
-          </h4>
-
-          <form
-            onSubmit={handleAddShopItem}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '8px'
-            }}
-          >
-            <input
-              style={styles.input}
-              placeholder="Item Name"
-              value={newItemName}
-              onChange={(e) => setNewItemName(e.target.value)}
-            />
-
-            <input
-              style={styles.input}
-              placeholder="Price (₹)"
-              value={newItemPrice}
-              onChange={(e) => setNewItemPrice(e.target.value)}
-            />
-
-            <input
-              style={styles.input}
-              placeholder="Description"
-              value={newItemDesc}
-              onChange={(e) => setNewItemDesc(e.target.value)}
-            />
-
-            <input
-              style={styles.input}
-              placeholder="Store / Payment Link"
-              value={newItemLink}
-              onChange={(e) => setNewItemLink(e.target.value)}
-            />
-
-            <button
-              style={styles.btnPrimary}
-              type="submit"
-            >
-              Add Product
-            </button>
-          </form>
-        </div>
-
-      </div>
-    </div>
-  )}
-
-
-  {/* ================================================================
-      SELECTED PLAYER MATCH ROOM TAB
-  ================================================================ */}
-
-  {activeTab === 'playerRoom' && selectedPlayerForRoom && (
-    <div>
-      <button
-        onClick={() => setActiveTab('leaderboard')}
-        style={{
-          marginBottom: '1rem',
-          padding: '0.5rem 1rem',
-          cursor: 'pointer',
-          backgroundColor: '#1e293b',
-          color: '#fff',
-          border: '1px solid #334155',
-          borderRadius: '6px',
-          fontWeight: 'bold'
-        }}
-      >
-        ← Back to Leaderboard
-      </button>
-
-      <DailyPlayerCheckIn
-        currentUser={{
-          id:
-            selectedPlayerForRoom.player_id ||
-            selectedPlayerForRoom.id ||
-            selectedPlayerForRoom.player_name ||
-            selectedPlayerForRoom.name,
-          name:
-            selectedPlayerForRoom.player_name ||
-            selectedPlayerForRoom.name
-        }}
-      />
-    </div>
-  )}
-
-</main>
-</div>
-);
-
-// no extra token
+  );
 }
 
 export default App;
