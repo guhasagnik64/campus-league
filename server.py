@@ -16,6 +16,11 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from analytics_engine import process_drill_and_match_leaderboard
 
+try:
+    from google.cloud import firestore as gc_firestore
+except Exception:
+    gc_firestore = None
+
 # =====================================================================
 # SOCKET.IO REAL-TIME ENGINE
 # =====================================================================
@@ -44,6 +49,113 @@ async def connect(sid, environ):
 @sio.event
 async def disconnect(sid):
     print(f"❌ [SOCKET DISCONNECTED] Client Detached: {sid}")
+
+
+# =====================================================================
+# GOOGLE CLOUD FIRESTORE PERSISTENCE
+# =====================================================================
+def _init_firestore():
+    """Initializes Google Cloud Firestore client if available and configured."""
+    if gc_firestore is None:
+        return None
+    try:
+        project_id = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT")
+        client = gc_firestore.Client(project=project_id) if project_id else gc_firestore.Client()
+        print("✅ [FIRESTORE] Connected to Google Cloud Firestore.", flush=True)
+        return client
+    except Exception as e:
+        print(f"⚠️ [FIRESTORE WARNING] Falling back to in-memory/SQLite state: {e}", flush=True)
+        return None
+
+
+FIRESTORE_DB = _init_firestore()
+
+
+def _fs_set_job(job_id: str, payload: dict):
+    if FIRESTORE_DB is None:
+        return
+    try:
+        doc = {k: v for k, v in payload.items() if k != "created"}
+        doc["updated_at"] = gc_firestore.SERVER_TIMESTAMP
+        FIRESTORE_DB.collection("drill_jobs").document(job_id).set(doc, merge=True)
+    except Exception as e:
+        print(f"⚠️ [FIRESTORE JOB WRITE WARNING]: {e}", flush=True)
+
+
+def _fs_get_job(job_id: str) -> dict | None:
+    if FIRESTORE_DB is None:
+        return None
+    try:
+        snap = FIRESTORE_DB.collection("drill_jobs").document(job_id).get()
+        if snap.exists:
+            data = snap.to_dict() or {}
+            data.pop("updated_at", None)
+            return data
+    except Exception as e:
+        print(f"⚠️ [FIRESTORE JOB READ WARNING]: {e}", flush=True)
+    return None
+
+
+def _fs_save_report_and_leaderboard(
+    job_id: str,
+    player_id: str,
+    player_name: str,
+    group_id: str,
+    drill_type: str,
+    drill_name: str,
+    result_data: dict,
+    leaderboard_entries: list[dict],
+):
+    if FIRESTORE_DB is None:
+        return
+    try:
+        # Keep Firestore docs compact (<1 MB limit)
+        compact_result = dict(result_data) if isinstance(result_data, dict) else {}
+        if isinstance(compact_result.get("events"), list) and len(compact_result["events"]) > 200:
+            compact_result["events"] = compact_result["events"][:200]
+
+        FIRESTORE_DB.collection("drill_reports").document(job_id).set({
+            "job_id": job_id,
+            "player_id": player_id,
+            "player_name": player_name,
+            "group_id": group_id or "default_group",
+            "drill_type": drill_type,
+            "drill_name": drill_name,
+            "result": compact_result,
+            "updated_at": gc_firestore.SERVER_TIMESTAMP,
+        }, merge=True)
+
+        for entry in leaderboard_entries:
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("player_id") or player_id)
+            doc_id = f"{eid}_{drill_type}".replace("/", "_")
+            FIRESTORE_DB.collection("leaderboard").document(doc_id).set({
+                **entry,
+                "updated_at": gc_firestore.SERVER_TIMESTAMP,
+            }, merge=True)
+    except Exception as e:
+        print(f"⚠️ [FIRESTORE REPORT/LEADERBOARD WRITE WARNING]: {e}", flush=True)
+
+
+def _fs_load_leaderboard(group_id: str | None = None) -> list[dict]:
+    if FIRESTORE_DB is None:
+        return []
+    try:
+        query = FIRESTORE_DB.collection("leaderboard")
+        if group_id:
+            query = query.where("group_id", "==", group_id)
+        docs = [d.to_dict() for d in query.limit(100).stream()]
+        cleaned = []
+        for row in docs:
+            if isinstance(row, dict):
+                item = dict(row)
+                item.pop("updated_at", None)
+                cleaned.append(item)
+        return cleaned
+    except Exception as e:
+        print(f"⚠️ [FIRESTORE LEADERBOARD READ WARNING]: {e}", flush=True)
+        return []
 
 
 # =====================================================================
@@ -232,12 +344,13 @@ def _record_players_to_leaderboard(
     requested_player_id: str,
     requested_player_name: str,
 ):
-    """Upserts all tracked players from video analysis into LEADERBOARD_CACHE and GROUP_LEADERBOARD_CACHE."""
+    """Upserts all tracked players from video analysis into caches and Firestore."""
     global LEADERBOARD_CACHE, GROUP_LEADERBOARD_CACHE
 
     is_pass_drill = "pass" in (drill_type or "").lower()
     active_group = group_id or "default_group"
     primary_entry = None
+    upserted_entries = []
 
     for idx, p in enumerate(players):
         if not isinstance(p, dict):
@@ -270,6 +383,7 @@ def _record_players_to_leaderboard(
             "speed": p.get("speed"),
             "createdAt": "Just now",
         }
+        upserted_entries.append(entry)
 
         LEADERBOARD_CACHE = [
             item for item in LEADERBOARD_CACHE
@@ -294,6 +408,18 @@ def _record_players_to_leaderboard(
 
         if p_id == str(requested_player_id) or primary_entry is None:
             primary_entry = entry
+
+    if upserted_entries and FIRESTORE_DB is not None:
+        try:
+            for item in upserted_entries:
+                eid = str(item.get("player_id") or requested_player_id)
+                doc_id = f"{eid}_{drill_type}".replace("/", "_")
+                FIRESTORE_DB.collection("leaderboard").document(doc_id).set({
+                    **item,
+                    "updated_at": gc_firestore.SERVER_TIMESTAMP,
+                }, merge=True)
+        except Exception as e:
+            print(f"⚠️ [FIRESTORE LEADERBOARD UPSERT WARNING]: {e}", flush=True)
 
     return primary_entry
 
@@ -321,6 +447,12 @@ def _prune_jobs(keep=50):
             DRILL_JOBS.pop(old_id, None)
 
 
+def _set_job_state(job_id: str, **updates):
+    job = DRILL_JOBS.setdefault(job_id, {"created": time.time()})
+    job.update(updates)
+    _fs_set_job(job_id, job)
+
+
 def _run_dribble_job(job_id, video_path, drill_id, tenant_id, player_id, player_name):
     """Runs dribble_analysis.py and stores an honest result (complete / no_data / failed)."""
     out_path = os.path.join(tempfile.gettempdir(), f"dribble_{job_id}.json")
@@ -333,7 +465,7 @@ def _run_dribble_job(job_id, video_path, drill_id, tenant_id, player_id, player_
         "--player", player_name,
         "--out", out_path,
     ]
-    job = DRILL_JOBS[job_id]
+    resolved_name = drill_id.replace("_", " ").title()
     try:
         with analysis_lock:
             print(f"--> [DRIBBLE JOB {job_id}] started: {drill_id} for {player_id}", flush=True)
@@ -351,8 +483,7 @@ def _run_dribble_job(job_id, video_path, drill_id, tenant_id, player_id, player_
                 if ann_url:
                     result_data["annotated_video_url"] = ann_url
                 result_data.setdefault("events", [])
-            job.update(status="complete", result=result_data)
-            resolved_name = drill_id.replace("_", " ").title()
+            _set_job_state(job_id, status="complete", result=result_data)
             if isinstance(result_data, dict) and isinstance(result_data.get("players"), list):
                 _record_players_to_leaderboard(
                     players=result_data["players"],
@@ -393,19 +524,29 @@ def _run_dribble_job(job_id, video_path, drill_id, tenant_id, player_id, player_
                     speed_val=result_data.get("speed"),
                     pass_val=result_data.get("pass_accuracy"),
                 )
+            _fs_save_report_and_leaderboard(
+                job_id=job_id,
+                player_id=player_id,
+                player_name=player_name,
+                group_id=tenant_id,
+                drill_type=drill_id,
+                drill_name=resolved_name,
+                result_data=result_data if isinstance(result_data, dict) else {},
+                leaderboard_entries=LEADERBOARD_CACHE,
+            )
         elif payload and payload.get("status") == "no_data":
-            job.update(status="no_data", message=payload.get("message", "No dribbling was detected."))
+            _set_job_state(job_id, status="no_data", message=payload.get("message", "No dribbling was detected."))
         elif payload and payload.get("status") == "failed":
-            job.update(status="failed", message=payload.get("error", "Analysis failed."))
+            _set_job_state(job_id, status="failed", message=payload.get("error", "Analysis failed."))
         else:
             hint = " (the process was killed, usually out of memory)" if proc.returncode == -9 else ""
             print(f"[DRIBBLE JOB {job_id}] no result file, exit code {proc.returncode}: {proc.stderr[-2000:]}", flush=True)
-            job.update(status="failed", message=f"Analysis stopped unexpectedly{hint}.")
+            _set_job_state(job_id, status="failed", message=f"Analysis stopped unexpectedly{hint}.")
     except subprocess.TimeoutExpired:
-        job.update(status="failed", message="Analysis took too long and was stopped.")
+        _set_job_state(job_id, status="failed", message="Analysis took too long and was stopped.")
     except Exception as err:
         print(f"[DRIBBLE JOB {job_id}] error: {err}", flush=True)
-        job.update(status="failed", message=f"Analysis error: {err}")
+        _set_job_state(job_id, status="failed", message=f"Analysis error: {err}")
     finally:
         _cleanup_temp_video(video_path)
         if os.path.exists(out_path):
@@ -445,7 +586,7 @@ async def upload_analysis(
         # ---- Dribbling / cone drills: real ball, foot and cone analysis, run as a background job ----
         if is_dribbling_drill(drillType):
             job_id = uuid.uuid4().hex[:12]
-            DRILL_JOBS[job_id] = {"status": "processing", "created": time.time()}
+            _set_job_state(job_id, status="processing", created=time.time(), drill_type=drillType, player_id=playerId)
             _prune_jobs()
             keep_video = True
             threading.Thread(
@@ -526,27 +667,40 @@ async def upload_analysis(
             "createdAt": "Just now"
         }
 
+        report_payload = {
+            "drill_type": drillType,
+            "drill_name": resolved_drill_name,
+            "player_id": playerId,
+            "player_name": playerName,
+            "score": score,
+            "display_metrics": display_metrics,
+            "rule_evaluations": [],
+            "coach_feedback": top_player.get("coach_feedback", []),
+            "events": events,
+            "annotated_video_url": annotated_video_url,
+            "reliability": "normal",
+            "identity_confirmed": matched is not None,
+            "tracking": {"players_tracked": len(players)}
+        }
+
+        _fs_save_report_and_leaderboard(
+            job_id=f"sync_{uuid.uuid4().hex[:10]}",
+            player_id=playerId,
+            player_name=playerName,
+            group_id=groupId,
+            drill_type=drillType,
+            drill_name=resolved_drill_name,
+            result_data=report_payload,
+            leaderboard_entries=[scorecard_entry],
+        )
+
         return {
             "success": True,
             "status": "complete",
             "message": "Video analysed",
             "analytics": results,
             "scorecard": scorecard_entry,
-            "result": {
-                "drill_type": drillType,
-                "drill_name": resolved_drill_name,
-                "player_id": playerId,
-                "player_name": playerName,
-                "score": score,
-                "display_metrics": display_metrics,
-                "rule_evaluations": [],
-                "coach_feedback": top_player.get("coach_feedback", []),
-                "events": events,
-                "annotated_video_url": annotated_video_url,
-                "reliability": "normal",
-                "identity_confirmed": matched is not None,
-                "tracking": {"players_tracked": len(players)}
-            }
+            "result": report_payload
         }
     except Exception as e:
         print(f"⚠️ [UPLOAD-ANALYSIS ERROR]: {e}", flush=True)
@@ -558,7 +712,7 @@ async def upload_analysis(
 
 @app.get("/api/drill-result/{job_id}")
 async def drill_result(job_id: str):
-    job = DRILL_JOBS.get(job_id)
+    job = DRILL_JOBS.get(job_id) or _fs_get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Result not found (the server may have restarted). Upload the video again.")
     return {k: v for k, v in job.items() if k != "created"} | {"job_id": job_id}
@@ -677,7 +831,7 @@ async def process_video(
             registered_players_db=REGISTERED_PLAYERS_DB,
             player_visual_ids=visual_ids,
             group_id=groupId,
-            target_player_id=playerId # 👈 Ensure the user ID is explicitly forwarded here
+            target_player_id=playerId
         )
 
         # Extract player data dynamically and normalize scores
@@ -698,6 +852,17 @@ async def process_video(
         LEADERBOARD_CACHE = list(player_map.values())
         target_group = groupId or "default_group"
         GROUP_LEADERBOARD_CACHE[target_group] = LEADERBOARD_CACHE
+
+        _fs_save_report_and_leaderboard(
+            job_id=f"proc_{uuid.uuid4().hex[:10]}",
+            player_id=playerId or playerName,
+            player_name=playerName,
+            group_id=target_group,
+            drill_type=drillType,
+            drill_name=drillType.replace("_", " ").title(),
+            result_data=results if isinstance(results, dict) else {"players": raw_list},
+            leaderboard_entries=LEADERBOARD_CACHE,
+        )
 
         await sio.emit('ui_telemetry_broadcast', {
             "player_id": playerName,
@@ -723,9 +888,10 @@ async def process_video(
 @app.get("/api/leaderboard")
 async def get_leaderboard(group_id: str | None = Query(None)):
     if group_id:
-        group_data = GROUP_LEADERBOARD_CACHE.get(group_id, [])
+        group_data = GROUP_LEADERBOARD_CACHE.get(group_id) or _fs_load_leaderboard(group_id)
         return {"success": True, "group_id": group_id, "leaderboard": group_data}
-    return {"success": True, "leaderboard": LEADERBOARD_CACHE, "groups": GROUP_LEADERBOARD_CACHE}
+    board = LEADERBOARD_CACHE or _fs_load_leaderboard()
+    return {"success": True, "leaderboard": board, "groups": GROUP_LEADERBOARD_CACHE}
 
 # 4. Daily Player Summary Endpoint
 @app.get("/api/player-summary/{player_id}")
@@ -763,24 +929,24 @@ async def get_player_summary(player_id: str):
 @app.get("/api/v1/league/leaderboard")
 async def get_league_leaderboard(type: str = "global", group_id: str | None = Query(None)):
     if group_id:
-        return GROUP_LEADERBOARD_CACHE.get(group_id, [])
-    if LEADERBOARD_CACHE:
-        return LEADERBOARD_CACHE
-    return []
+        return GROUP_LEADERBOARD_CACHE.get(group_id) or _fs_load_leaderboard(group_id)
+    board = LEADERBOARD_CACHE or _fs_load_leaderboard()
+    return board
 
 @app.get("/api/v1/reports/latest")
 async def get_latest_report():
-    if LEADERBOARD_CACHE:
-        return LEADERBOARD_CACHE[-1]
+    board = LEADERBOARD_CACHE or _fs_load_leaderboard()
+    if board:
+        return board[-1]
     return {}
 
 # 6. Player Private Scorecard Endpoint (Fixes 404 Error in PlayerProfileScorecard)
 @app.get("/api/v1/players/{player_id}/scorecard")
 @app.get("/api/players/{player_id}/scorecard")
 async def get_player_scorecard(player_id: str):
-    # Find matching player in cache or fallback to default scorecard payload
+    board = LEADERBOARD_CACHE or _fs_load_leaderboard()
     matched_player = None
-    for item in LEADERBOARD_CACHE:
+    for item in board:
         if isinstance(item, dict) and item.get("player_id") == player_id:
             matched_player = item
             break
@@ -791,7 +957,7 @@ async def get_player_scorecard(player_id: str):
             "has_data": False,
             "player_id": player_id,
             "scorecard": None,
-            "recent_drills": LEADERBOARD_CACHE[-5:] if LEADERBOARD_CACHE else []
+            "recent_drills": board[-5:] if board else []
         }
 
     ovr = matched_player.get("ovr_score")
@@ -805,7 +971,7 @@ async def get_player_scorecard(player_id: str):
         "technical_score": f"{ovr} / 100" if ovr is not None else None,
         "pass_accuracy": matched_player.get("pass_acc"),
         "scorecard": matched_player,
-        "recent_drills": LEADERBOARD_CACHE[-5:] if LEADERBOARD_CACHE else []
+        "recent_drills": board[-5:] if board else []
     }
 
 # =====================================================================
@@ -842,4 +1008,5 @@ async def catch_all(full_path: str):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("server:app_asgi", host="127.0.0.1", port=8000, reload=True)
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("server:app_asgi", host="0.0.0.0", port=port, reload=False)
