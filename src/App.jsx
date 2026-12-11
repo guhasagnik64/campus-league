@@ -49,7 +49,7 @@ async function pollDrillResult(baseUrl, jobId, intervalMs = 4000, timeoutMs = 30
   }
   return { status: 'failed', message: 'The analysis is taking longer than expected. Please check back later.' };
 }
-const MAX_DRILL_VIDEO_SECONDS = 300;
+const LONG_DRILL_VIDEO_WARNING_SECONDS = 600; // Advisory only (10 min+); any video length is allowed
 // ==========================================
 // 1. STUDENT ATTIRE UPLOADER COMPONENT
 // ==========================================
@@ -504,14 +504,10 @@ function App() {
     const probeVideo = document.createElement('video');
     probeVideo.preload = 'metadata';
     probeVideo.onloadedmetadata = () => {
-      if (probeVideo.duration > MAX_DRILL_VIDEO_SECONDS) {
-        URL.revokeObjectURL(previewUrl);
-        setSelectedVideoFile(null);
-        setVideoPreviewUrl(null);
-        setVideoDurationWarning('⚠️ Drill video exceeds the 5-minute (300s) maximum limit.');
-      } else {
-        setSelectedVideoFile(file);
-        setVideoPreviewUrl(previewUrl);
+      setSelectedVideoFile(file);
+      setVideoPreviewUrl(previewUrl);
+      if (probeVideo.duration > LONG_DRILL_VIDEO_WARNING_SECONDS) {
+        setVideoDurationWarning('ℹ️ Long drill video detected — full-length analysis will run in the background and may take a few minutes.');
       }
     };
     probeVideo.src = previewUrl;
