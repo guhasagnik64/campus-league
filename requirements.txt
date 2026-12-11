@@ -8,10 +8,12 @@ torchvision
 ultralytics
 fastapi
 uvicorn
-opencv-python
+opencv-python-headless
+# opencv-python
 pandas
 requests
 python-dotenv
 numpy
 firebase-admin
+google-cloud-firestore
 python-multipart
