@@ -1,22 +1,12 @@
 // src/App.jsx
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { socket } from './socket';
-import { db } from './firebase';
 import { AVAILABLE_DRILLS, DRILL_RULES } from './utils/drills';
 
-import {
-  collection,
-  addDoc,
-  query,
-  orderBy,
-  onSnapshot,
-  serverTimestamp,
-  updateDoc,
-  doc,
-  arrayUnion,
-  arrayRemove
-} from 'firebase/firestore';
+// Browser Firestore real-time listeners disabled so the frontend uses the backend API
+// and avoids WebChannelConnection "Listen" transport errors.
+const db = null;
 
 // Safely import external child components with graceful fallbacks
 import DashboardUploader from './components/DashboardUploader';
@@ -49,7 +39,7 @@ async function pollDrillResult(baseUrl, jobId, intervalMs = 4000, timeoutMs = 30
   }
   return { status: 'failed', message: 'The analysis is taking longer than expected. Please check back later.' };
 }
-const LONG_DRILL_VIDEO_WARNING_SECONDS = 600; // Advisory only (10 min+); any video length is allowed
+const MAX_DRILL_VIDEO_SECONDS = 300;
 // ==========================================
 // 1. STUDENT ATTIRE UPLOADER COMPONENT
 // ==========================================
@@ -76,7 +66,7 @@ function StudentAttireUploader({ user, tenantId = "default_facility", sessionDat
       setPreviewUrl(imageUrl);
       setUploadStatus("");
 
-      // 💡 Mark calibration active in browser storage
+      // Mark calibration active in browser storage
       localStorage.setItem("intake_active_SA", "true");
 
       // Convert to base64 for persistent memory in parent state / localStorage
@@ -125,7 +115,7 @@ function StudentAttireUploader({ user, tenantId = "default_facility", sessionDat
       }
     } catch (error) {
       console.error("Attire Upload Error:", error);
-      setUploadStatus('❌ Connection failed to port 8000');
+      setUploadStatus('❌ Connection failed to analysis server');
     } finally {
       setIsUploading(false);
     }
@@ -364,7 +354,6 @@ function App() {
   const [isAcademySubscribed] = useState(true);
   const [isMatchReportPaid] = useState(false);
   const [reportTimeLeft] = useState('23:59:59');
-  const resultVideoRef = useRef(null);
 
   // ==========================================
   // 👥 GROUP DRILL STATE HOOKS & HANDLERS
@@ -393,7 +382,6 @@ function App() {
     if (!videoFile) return alert("Please select a drill video file.");
 
     const formData = new FormData();
-    // 1. Updated key from 'video' to 'file' to align with server parsing
     formData.append('file', videoFile);
 
     const playersMetadata = [];
@@ -418,7 +406,6 @@ function App() {
     formData.append('group_config', JSON.stringify(groupConfig));
 
     try {
-      // 2. Updated port from 8002 to active port 8000 via environment or fallback
       const UPLOAD_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || window.location.origin;
       const response = await fetch(`${UPLOAD_BASE_URL}/api/process-group-drill`, {
         method: 'POST',
@@ -430,13 +417,14 @@ function App() {
         throw new Error(errorData.error || `Server error ${response.status}`);
       }
 
-      const result = await response.json();
+      await response.json();
       alert("Group analysis started successfully!");
     } catch (error) {
       console.error("Failed to upload group drill:", error);
       alert("Network error processing video.");
     }
   };
+
   // ==========================================
   // PERSISTENT INTAKE PHOTO MEMORY STATE
   // ==========================================
@@ -504,10 +492,14 @@ function App() {
     const probeVideo = document.createElement('video');
     probeVideo.preload = 'metadata';
     probeVideo.onloadedmetadata = () => {
-      setSelectedVideoFile(file);
-      setVideoPreviewUrl(previewUrl);
-      if (probeVideo.duration > LONG_DRILL_VIDEO_WARNING_SECONDS) {
-        setVideoDurationWarning('ℹ️ Long drill video detected — full-length analysis will run in the background and may take a few minutes.');
+      if (probeVideo.duration > MAX_DRILL_VIDEO_SECONDS) {
+        URL.revokeObjectURL(previewUrl);
+        setSelectedVideoFile(null);
+        setVideoPreviewUrl(null);
+        setVideoDurationWarning('⚠️ Drill video exceeds the 5-minute (300s) maximum limit.');
+      } else {
+        setSelectedVideoFile(file);
+        setVideoPreviewUrl(previewUrl);
       }
     };
     probeVideo.src = previewUrl;
@@ -569,25 +561,32 @@ function App() {
 
   const handleAddGround = async (e) => {
     e.preventDefault();
-    await addDoc(collection(db, "futsal_grounds"), {
+    const newGround = {
+      id: `ground_${Date.now()}`,
       name: newGroundName,
+      venueName: newGroundName,
       time: newGroundTime,
+      availableSlots: newGroundTime,
       price: newGroundPrice,
       link: newGroundLink,
+      externalBookingUrl: newGroundLink,
       photoUrl: newGroundPhoto || "https://images.unsplash.com/photo-1574629810360-7efbbe195018?auto=format&fit=crop&w=500&q=80"
-    });
+    };
+    setFutsalGrounds((prev) => [...prev, newGround]);
     setNewGroundName(''); setNewGroundTime(''); setNewGroundPrice(''); setNewGroundLink(''); setNewGroundPhoto('');
   };
 
   const handleAddStoreItem = async (e) => {
     e.preventDefault();
-    await addDoc(collection(db, "shop_items"), {
+    const newItem = {
+      id: `item_${Date.now()}`,
       itemName: newItemName,
       itemPrice: newItemPrice,
       itemDescription: newItemDesc,
       purchaseUrl: newItemLink,
       photoUrl: newItemPhoto || "https://images.unsplash.com/photo-1511886929837-354d827aae26?auto=format&fit=crop&w=500&q=80"
-    });
+    };
+    setShopItems((prev) => [...prev, newItem]);
     setNewItemName(''); setNewItemPrice(''); setNewItemDesc(''); setNewItemLink(''); setNewItemPhoto('');
   };
 
@@ -625,38 +624,23 @@ function App() {
       if (parsedUser.role === 'admin') setVendorAuth(p => ({ ...p, isAdmin: true }));
     }
 
-    const onSnapError = (label) => (err) => {
-      console.warn(`[Firestore ${label} listener] fallback/warning:`, err?.code || err?.message || err);
-    };
+    const handleTelemetry = (data) => setDrillAnalyticsData(data);
+    socket.on('ui_telemetry_broadcast', handleTelemetry);
 
-    const unsubAds = onSnapshot(collection(db, "ads"), (s) => {
-      const fetchedAds = s.docs.map(d => ({ id: d.id, ...d.data() }));
-      if (fetchedAds.length > 0) setAds(fetchedAds);
-    }, onSnapError("ads"));
-
-    const unsubGrounds = onSnapshot(collection(db, "futsal_grounds"), (s) => {
-      setFutsalGrounds(s.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, onSnapError("futsal_grounds"));
-
-    const unsubShopItems = onSnapshot(collection(db, "shop_items"), (s) => {
-      setShopItems(s.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, onSnapError("shop_items"));
-
-    const qPosts = query(collection(db, "posts"), orderBy("createdAt", "desc"));
-    const unsubPosts = onSnapshot(qPosts, (s) => {
-      setPosts(s.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, onSnapError("posts"));
-
-    socket.on('ui_telemetry_broadcast', (data) => setDrillAnalyticsData(data));
-
-    const timer = setInterval(() => { if (ads.length > 0) setAdIndex((p) => (p + 1) % ads.length); }, 5000);
+    const timer = setInterval(() => {
+      setAds((prevAds) => {
+        if (prevAds.length > 0) {
+          setAdIndex((p) => (p + 1) % prevAds.length);
+        }
+        return prevAds;
+      });
+    }, 5000);
 
     return () => {
-      unsubAds(); unsubGrounds(); unsubShopItems(); unsubPosts();
-      socket.off('drill_telemetry_update');
+      socket.off('ui_telemetry_broadcast', handleTelemetry);
       clearInterval(timer);
     };
-  }, [ads.length]);
+  }, []);
 
   // ==========================================
   // ACTION & EVENT HANDLERS
@@ -665,93 +649,86 @@ function App() {
     e.preventDefault();
     if (!newPostText.trim()) return;
 
-    try {
-      await addDoc(collection(db, "posts"), {
-        author: user.name,
-        school: user.school,
-        text: newPostText,
-        likes: [],
-        createdAt: serverTimestamp()
-      });
-      setNewPostText('');
-    } catch (err) {
-      console.error("Post Creation Error:", err);
-    }
+    const postItem = {
+      id: `post_${Date.now()}`,
+      author: user?.name || 'Athlete',
+      school: user?.school || 'Campus',
+      text: newPostText,
+      likes: [],
+      createdAt: new Date().toISOString()
+    };
+    setPosts((prev) => [postItem, ...prev]);
+    setNewPostText('');
   };
 
   const handleLikePost = async (postId, currentLikes = []) => {
-    try {
-      const postRef = doc(db, "posts", postId);
-      if (currentLikes.includes(user.id)) {
-        await updateDoc(postRef, { likes: arrayRemove(user.id) });
-      } else {
-        await updateDoc(postRef, { likes: arrayUnion(user.id) });
-      }
-    } catch (err) {
-      console.error("Like Post Error:", err);
-    }
+    const actorId = user?.id || 'guest';
+    setPosts((prev) =>
+      prev.map((post) => {
+        if (post.id !== postId) return post;
+        const likesList = Array.isArray(post.likes) ? post.likes : [];
+        const updatedLikes = likesList.includes(actorId)
+          ? likesList.filter((id) => id !== actorId)
+          : [...likesList, actorId];
+        return { ...post, likes: updatedLikes };
+      })
+    );
   };
 
   const handleCreateAd = async (e) => {
     e.preventDefault();
     if (!newAdText.trim()) return;
 
-    try {
-      await addDoc(collection(db, "ads"), {
-        text: newAdText,
-        url: newAdUrl,
-        bg: newBannerBg || '#4f46e5',
-        createdAt: serverTimestamp()
-      });
-      setNewAdText('');
-      setNewAdUrl('');
-    } catch (err) {
-      console.error("Ad Creation Error:", err);
-    }
+    const adItem = {
+      id: `ad_${Date.now()}`,
+      text: newAdText,
+      url: newAdUrl,
+      bg: newBannerBg || '#4f46e5',
+      createdAt: new Date().toISOString()
+    };
+    setAds((prev) => [...prev, adItem]);
+    setNewAdText('');
+    setNewAdUrl('');
   };
 
   const handleAddFutsalGround = async (e) => {
     e.preventDefault();
     if (!newGroundName.trim()) return;
 
-    try {
-      await addDoc(collection(db, "futsal_grounds"), {
-        venueName: newGroundName,
-        availableSlots: newGroundTime,
-        price: newGroundPrice,
-        externalBookingUrl: newGroundLink,
-        photoUrl: "https://images.unsplash.com/photo-1574629810360-7efbbe195018?auto=format&fit=crop&w=500&q=80",
-        createdAt: serverTimestamp()
-      });
-      setNewGroundName('');
-      setNewGroundTime('');
-      setNewGroundPrice('');
-      setNewGroundLink('');
-    } catch (err) {
-      console.error("Ground Addition Error:", err);
-    }
+    const groundItem = {
+      id: `ground_${Date.now()}`,
+      venueName: newGroundName,
+      availableSlots: newGroundTime,
+      price: newGroundPrice,
+      externalBookingUrl: newGroundLink,
+      photoUrl: "https://images.unsplash.com/photo-1574629810360-7efbbe195018?auto=format&fit=crop&w=500&q=80",
+      createdAt: new Date().toISOString()
+    };
+    setFutsalGrounds((prev) => [...prev, groundItem]);
+    setNewGroundName('');
+    setNewGroundTime('');
+    setNewGroundPrice('');
+    setNewGroundLink('');
   };
 
   const handleAddShopItem = async (e) => {
     e.preventDefault();
     if (!newItemName.trim()) return;
 
-    try {
-      await addDoc(collection(db, "shop_items"), {
-        itemName: newItemName,
-        itemPrice: newItemPrice,
-        itemDescription: newItemDesc,
-        purchaseUrl: newItemLink,
-        photoUrl: "https://images.unsplash.com/photo-1511886929837-354d827aae26?auto=format&fit=crop&w=500&q=80",
-        createdAt: serverTimestamp()
-      });
-      setNewItemName('');
-      setNewItemPrice('');
-      setNewItemDesc('');
-      setNewItemLink('');
-    } catch (err) {
-      console.error("Shop Item Addition Error:", err);
-    }
+    const item = {
+      id: `shop_${Date.now()}`,
+      itemName: newItemName,
+      itemPrice: newItemPrice,
+      itemDescription: newItemDesc,
+      purchaseUrl: newItemLink,
+      photoUrl: "https://images.unsplash.com/photo-1511886929837-354d827aae26?auto=format&fit=crop&w=500&q=80",
+      createdAt: new Date().toISOString()
+    };
+    setShopItems((prev) => [...prev, item]);
+    setNewItemName('');
+    setNewItemPrice('');
+    setNewItemDesc('');
+    setNewItemLink('');
   };
 
   const handleDrillChange = (e) => {
@@ -768,10 +745,7 @@ function App() {
 
     setIsAnalyzing(true);
 
-    // Dynamically grabs whichever name property the logged-in user state holds
     const activePlayerName = user?.name || user?.displayName || user?.username || localStorage.getItem("userName") || "Logged Athlete";
-
-    // 💡 Grab active player ID or fallback to profile ID
     const activePlayerId = user?.id || localStorage.getItem("activePlayerId") || "user_1793429157605";
     const selectedDrillObj = AVAILABLE_DRILLS.find((d) => d.id === selectedDrill);
     const activeDrillName = selectedDrillObj?.label || selectedDrillObj?.name || selectedDrill;
@@ -782,8 +756,6 @@ function App() {
       formData.append("drillType", selectedDrill);
       formData.append("drillName", activeDrillName);
       formData.append("playerName", activePlayerName);
-
-      // 👉 EXPLICIT PLAYER ID BINDING:
       formData.append("playerId", activePlayerId);
       formData.append("groupId", groupId || "default_facility");
       formData.append("coachId", user?.coachName || "Coach Tamal");
@@ -830,7 +802,6 @@ function App() {
         return;
       }
 
-      // Dribbling / cone drills are analysed in the background: wait for the real result.
       let outcome = responseData;
       if (responseData.status === "processing" && responseData.job_id) {
         setAnalysisReport({
@@ -843,12 +814,6 @@ function App() {
 
       if (outcome?.status === "complete" && outcome.result) {
         const result = outcome.result;
-        const resolvedVideoUrl = result.annotated_video_url
-          ? (result.annotated_video_url.startsWith("http")
-            ? result.annotated_video_url
-            : `${UPLOAD_BASE_URL}${result.annotated_video_url}`)
-          : null;
-
         const finalData = {
           ...baseReport,
           status: "complete",
@@ -857,26 +822,15 @@ function App() {
           display_metrics: result.display_metrics || [],
           rule_evaluations: result.rule_evaluations || [],
           coach_feedback: result.coach_feedback || [],
-          events: Array.isArray(result.events) ? result.events : [],
-          annotated_video_url: resolvedVideoUrl,
+          events: result.events || [],
+          annotated_video_url: result.annotated_video_url || null,
           reliability: result.reliability || "normal",
           identity_confirmed: result.identity_confirmed ?? null,
           tracking: result.tracking || null,
           createdAt: new Date().toISOString()
         };
         setAnalysisReport(finalData);
-
-        // Save only real results to the leaderboard.
-        if (finalData.score !== null && finalData.identity_confirmed !== false) {
-          try {
-            await addDoc(collection(db, "leaderboard"), {
-              ...finalData,
-              createdAt: serverTimestamp()
-            });
-          } catch (fsErr) {
-            console.warn("Firestore sync skipped due to network connectivity:", fsErr);
-          }
-        }
+        handleDrillVideoUploadComplete();
         alert("Video analysis complete! Your results are shown below.");
       } else if (outcome?.status === "no_data") {
         setAnalysisReport({
@@ -906,7 +860,6 @@ function App() {
   };
 
   const handleLogin = async (role = 'student') => {
-    // 1. ADMIN LOGIN PATH: Immediate entry without requiring athlete form details
     if (role === 'admin') {
       const adminUser = {
         id: `admin_${Date.now()}`,
@@ -925,7 +878,6 @@ function App() {
       return;
     }
 
-    // 2. ATHLETE/STUDENT LOGIN PATH: Enforce full validation
     const isOtherSelected = formData.school === 'Other';
 
     if (!formData.name?.trim() || !formData.phone?.trim() || !formData.school?.trim() || !formData.coachName?.trim()) {
@@ -955,6 +907,7 @@ function App() {
     localStorage.setItem('jsports_user', JSON.stringify(realUser));
     setUser(realUser);
   };
+
   const handleLogout = () => {
     localStorage.removeItem('jsports_user');
     setUser(null);
@@ -1262,51 +1215,6 @@ function App() {
                           color: status === 'failed' ? '#fca5a5' : '#cbd5e1'
                         }}>
                           {analysisReport.message}
-                        </div>
-                      )}
-
-                      {status === 'complete' && analysisReport.annotated_video_url && (
-                        <div style={{ marginBottom: '14px' }}>
-                          <div style={{ fontSize: '12px', color: '#94a3b8', marginBottom: '6px' }}>
-                            Annotated Tracking Playback
-                          </div>
-                          <video
-                            ref={resultVideoRef}
-                            src={analysisReport.annotated_video_url}
-                            controls
-                            style={{ width: '100%', maxHeight: '240px', borderRadius: '8px', backgroundColor: '#020617' }}
-                          />
-                        </div>
-                      )}
-
-                      {status === 'complete' && analysisReport.events?.length > 0 && (
-                        <div style={{ marginBottom: '14px' }}>
-                          <strong style={{ fontSize: '12px', color: '#cbd5e1' }}>Detected Timeline Events:</strong>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '6px' }}>
-                            {analysisReport.events.map((ev, idx) => (
-                              <button
-                                key={idx}
-                                type="button"
-                                onClick={() => {
-                                  if (resultVideoRef.current && typeof ev.sec === 'number') {
-                                    resultVideoRef.current.currentTime = ev.sec;
-                                    resultVideoRef.current.play?.();
-                                  }
-                                }}
-                                style={{
-                                  backgroundColor: '#1e293b',
-                                  color: '#38bdf8',
-                                  border: '1px solid #334155',
-                                  borderRadius: '6px',
-                                  padding: '4px 8px',
-                                  fontSize: '11px',
-                                  cursor: 'pointer'
-                                }}
-                              >
-                                {ev.sec}s · {ev.label}
-                              </button>
-                            ))}
-                          </div>
                         </div>
                       )}
 

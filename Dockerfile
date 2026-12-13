@@ -35,5 +35,5 @@ COPY trackers/ ./trackers/
 # Copy the compiled React frontend from Stage 1
 COPY --from=frontend-build /app/dist ./dist
 
-# Start FastAPI via Uvicorn on Render's assigned port
-CMD sh -c "python3 -m uvicorn server:app_asgi --host 0.0.0.0 --port ${PORT:-10000}"
+# Start FastAPI via Uvicorn on the runtime assigned port (Cloud Run / Render)
+CMD sh -c "python3 -m uvicorn server:app_asgi --host 0.0.0.0 --port ${PORT:-8000}"
